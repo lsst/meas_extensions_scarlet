@@ -21,7 +21,6 @@
 
 import dataclasses
 import logging
-import time
 
 import lsst.afw.detection as afwDet
 import lsst.afw.image as afwImage
@@ -39,7 +38,9 @@ from deprecated.sphinx import deprecated
 from lsst.cell_coadds import StitchedPsf
 
 from . import utils
-from .deconvolve.kernel import _capDiffKernel, _cellLipschitz, calculateUpdateStep
+from .deconvolve.diagnostics import _diagnostics
+from .deconvolve.kernel import calculateUpdateStep  # noqa: F401
+from .deconvolve.solver import _deconvolve
 from .stitched_psf import ScarletStitchedPsf
 
 log = logging.getLogger(__name__)
@@ -362,16 +363,8 @@ class DeconvolveExposureTask(pipeBase.PipelineTask):
             coadd = coadd.to_legacy()
         observation = self._buildObservation(coadd, catalog, band)
 
-        # Build the per-pixel footprint mask from the catalog, if one
-        # was supplied, so the deconvolution loop only needs to know
-        # about the mask itself rather than how it was derived.
         if catalog is not None:
-            bbox = coadd.getBBox()
-            width, height = bbox.getDimensions()
-            x0, y0 = bbox.getMin()
-            footprintImage = afwDet.footprintsToNumpy(
-                catalog, shape=(height, width), xy0=(x0, y0)
-            )
+            footprintImage = afwDet.footprintsToNumpy(catalog, bbox=coadd.getBBox())
         else:
             footprintImage = None
 
@@ -487,209 +480,20 @@ class DeconvolveExposureTask(pipeBase.PipelineTask):
         loss : `list` [`float`]
             The log-likelihood at each iteration.
         """
-        band = observation.bands[0]
-        yx0 = observation.bbox.origin
-        dtype = observation.images.dtype
-        setupStart = time.perf_counter()
-        lipschitzRaw = _cellLipschitz(observation)
-        if self.config.capDiffKernel:
-            _capDiffKernel(observation)
-        step = calculateUpdateStep(observation)
-        setupTime = time.perf_counter() - setupStart
-
-        def prox(image: np.ndarray) -> np.ndarray:
-            """Zero the negative, non-finite and out-of-footprint pixels."""
-            # ``nan_to_num`` replaces +inf with the largest finite float
-            # unless it is told to use zero.
-            projected = np.clip(np.nan_to_num(image, posinf=0, neginf=0), 0, None)
-            if footprintImage is not None:
-                projected = projected * footprintImage
-            return projected
-
-        if self.config.useZeroInit:
-            x = np.zeros(observation.images.shape, dtype=dtype)
-        else:
-            x = observation.images.data.copy()
-
-        if self.config.useFista:
-            parameter = scl.FistaParameter(
-                x,
-                # The step may be an array, which has to be passed as a
-                # function.
-                step=lambda _x: step,
-                grad=lambda input_grad, _x: input_grad,  # identity; update() needs a callable
-                prox=prox,
-            )
-        else:
-            parameter = None
-
-        loss = []
-        iterTime = []
-        converged = False
-        nStepHalved = 0
-        for n in range(self.config.maxIter):
-            iterStart = time.perf_counter()
-            # cache=True reuses the FFT plan across iterations; the
-            # image shape is stable inside the loop so this is a free
-            # speedup at zero correctness cost.
-            model = scl.Image(x, bands=(band,), yx0=yx0)
-            residual = observation.images - observation.convolve(model, cache=True)
-            if np.all(~np.isfinite(residual.data)):
-                self.log.warning(f"Residual is non-finite at iteration {n}, stopping deconvolution")
-                loss.append(-np.inf)
-                iterTime.append(time.perf_counter() - iterStart)
-                break
-            # Pixels with zero weight do not contribute to the fit. The
-            # gradient is not masked, so the model is still updated in those
-            # pixels by the residual in their neighbors.
-            residual.data[observation.weights.data == 0] = 0
-            loss.append(-0.5 * np.nansum(residual.data**2))
-            gradient = observation.convolve(residual, grad=True, cache=True)
-            if parameter is not None:
-                # ``update`` descends, so negate the gradient to ascend.
-                # It also applies ``prox``.
-                parameter.update(n, -np.nan_to_num(gradient.data))
-                x = parameter.x
-            else:
-                # Multiplying by the float step promotes the model to
-                # float64.
-                x = prox(x + step * gradient.data).astype(dtype, copy=False)
-                # Check for a diverging model. This is not done for FISTA,
-                # which requires a constant step.
-                if len(loss) > 1 and loss[-1] < loss[-2]:
-                    step = step / 2
-                    nStepHalved += 1
-                    self.log.warning(
-                        f"Loss increased at iteration {n}, decreasing scale to {float(np.max(step))}"
-                    )
-
-            iterTime.append(time.perf_counter() - iterStart)
-            # Check for convergence
-            if n > self.config.minIter and np.abs(loss[-1] - loss[-2]) < self.config.eRel * np.abs(loss[-1]):
-                converged = True
-                break
-
-        model = scl.Image(x, bands=(band,), yx0=yx0)
-        self._recordDiagnostics(
+        result = _deconvolve(
             observation,
-            model,
-            step=step,
-            lipschitzRaw=lipschitzRaw,
-            loss=loss,
-            iterTime=iterTime,
-            setupTime=setupTime,
-            converged=converged,
-            nStepHalved=nStepHalved,
+            maxIter=self.config.maxIter,
+            minIter=self.config.minIter,
+            eRel=self.config.eRel,
+            useFista=self.config.useFista,
+            useZeroInit=self.config.useZeroInit,
+            capDiffKernel=self.config.capDiffKernel,
+            footprintImage=footprintImage,
+            log=self.log,
         )
-        return model, loss
-
-    def _recordDiagnostics(
-        self,
-        observation: scl.Observation,
-        model: scl.Image,
-        step: float | np.ndarray,
-        lipschitzRaw: list[float],
-        loss: list[float],
-        iterTime: list[float],
-        setupTime: float,
-        converged: bool,
-        nStepHalved: int,
-    ) -> None:
-        """Add diagnostics of the deconvolution to the task metadata.
-
-        The per-cell values are in the order of
-        `ScarletStitchedPsf._cell_boxes`. For any other PSF the whole image
-        is a single cell.
-
-        Parameters
-        ----------
-        observation :
-            Scarlet lite Observation that was deconvolved.
-        model :
-            The deconvolved image.
-        step :
-            The step at the end of the deconvolution.
-        lipschitzRaw :
-            The Lipschitz constant of each cell before the difference
-            kernel was capped.
-        loss :
-            The log-likelihood at each iteration.
-        iterTime :
-            The time in seconds of each iteration.
-        setupTime :
-            The time in seconds to cap the kernel and calculate the step.
-        converged :
-            Whether the relative change in the loss was below
-            ``config.eRel``.
-        nStepHalved :
-            The number of times that the step was halved.
-        """
-        kernel = observation.diff_kernel
-        bbox = observation.bbox
-        if isinstance(kernel, ScarletStitchedPsf):
-            boxes = kernel._cell_boxes(bbox)
-        else:
-            boxes = [bbox]
-
-        residual = (observation.images - observation.convolve(model, cache=True)).data[0]
-        valid = observation.weights.data[0] > 0
-        y0, x0 = bbox.origin
-
-        def cellStats(box: scl.Box) -> tuple[float, float, float]:
-            """Return the residual RMS, model sum and image sum of a cell."""
-            (cy, cx), (height, width) = box.origin, box.shape
-            slices = (slice(cy - y0, cy - y0 + height), slice(cx - x0, cx - x0 + width))
-            cellValid = valid[slices]
-            if not np.any(cellValid):
-                return float("nan"), 0.0, 0.0
-            return (
-                float(np.sqrt(np.mean(residual[slices][cellValid] ** 2))),
-                float(np.sum(model.data[0][slices], dtype=float)),
-                float(np.sum(observation.images.data[0][slices][cellValid], dtype=float)),
-            )
-
-        stats = [cellStats(box) for box in boxes]
-        stepArray = np.atleast_1d(step)
-        modelData = model.data[0]
-        # High frequency structure in the model, relative to its flux. This
-        # increases if the model fits the noise.
-        laplacian = (
-            4 * modelData[1:-1, 1:-1]
-            - modelData[:-2, 1:-1]
-            - modelData[2:, 1:-1]
-            - modelData[1:-1, :-2]
-            - modelData[1:-1, 2:]
-        )
-        modelSum = float(np.sum(modelData, dtype=float))
-
-        md = self.metadata
-        md["nIter"] = len(loss)
-        md["converged"] = converged
-        md["nStepHalved"] = nStepHalved
-        md["loss"] = [float(value) for value in loss]
-        md["iterTime"] = [float(value) for value in iterTime]
-        md["setupTime"] = float(setupTime)
-        md["stepMin"] = float(np.min(stepArray))
-        md["stepMedian"] = float(np.median(stepArray))
-        md["stepMax"] = float(np.max(stepArray))
-        md["cellLipschitzRaw"] = lipschitzRaw
-        md["cellLipschitz"] = _cellLipschitz(observation)
-        md["cellMinX"] = [int(box.origin[1]) for box in boxes]
-        md["cellMinY"] = [int(box.origin[0]) for box in boxes]
-        md["cellResidualRms"] = [value[0] for value in stats]
-        md["cellModelSum"] = [value[1] for value in stats]
-        md["cellImageSum"] = [value[2] for value in stats]
-        md["residualRms"] = float(np.sqrt(np.mean(residual[valid] ** 2))) if np.any(valid) else float("nan")
-        md["noiseRms"] = float(observation.noise_rms[0])
-        md["nValid"] = int(np.sum(valid))
-        md["validFraction"] = float(np.mean(valid))
-        md["modelSum"] = modelSum
-        md["imageSum"] = float(np.sum(observation.images.data[0][valid], dtype=float))
-        md["modelMax"] = float(np.max(modelData))
-        md["modelNonzeroFraction"] = float(np.mean(modelData > 0))
-        md["modelLaplacianRatio"] = (
-            float(np.sum(np.abs(laplacian), dtype=float) / modelSum) if modelSum > 0 else float("nan")
-        )
+        for key, value in _diagnostics(observation, result).items():
+            self.metadata[key] = value
+        return result.model, result.loss
 
     def _modelToExposure(
         self,
