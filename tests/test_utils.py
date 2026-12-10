@@ -360,7 +360,7 @@ class TestUtils(lsst.utils.tests.TestCase):
 
         with warnings.catch_warnings():
             warnings.simplefilter("error", RuntimeWarning)
-            observation = mes.utils.buildObservation(
+            observation = mes.convert.buildObservation(
                 modelPsf, Point2I(25, 25), mCoadd
             )
 
@@ -382,11 +382,11 @@ class TestUtils(lsst.utils.tests.TestCase):
 
         # Test that building the observation fails without a catalog
         with self.assertRaises(NoWorkFound):
-            mes.utils.buildObservation(modelPsf, Point2I(25, 25), mCoadd)
+            mes.convert.buildObservation(modelPsf, Point2I(25, 25), mCoadd)
 
         # Test that building the observation fails even with a catalog
         with self.assertRaises(NoWorkFound):
-            mes.utils.buildObservation(modelPsf, Point2I(25, 25), mCoadd, catalog=catalog)
+            mes.convert.buildObservation(modelPsf, Point2I(25, 25), mCoadd, catalog=catalog)
 
     def test_buildObservation_stitched_psf(self):
         """With ``useStitchedPsf``, a multiband coadd of ``StitchedPsf``
@@ -408,7 +408,7 @@ class TestUtils(lsst.utils.tests.TestCase):
         mCoadd = afwImage.MultibandExposure.fromExposures(bands, coadds)
 
         modelPsf = scl.utils.integrated_circular_gaussian(sigma=0.8).astype(np.float32)
-        observation = mes.utils.buildObservation(
+        observation = mes.convert.buildObservation(
             modelPsf, Point2I(size // 2, size // 2), mCoadd, useStitchedPsf=True
         )
 
@@ -420,7 +420,7 @@ class TestUtils(lsst.utils.tests.TestCase):
         self.assertEqual(convolved.shape, observation.images.shape)
 
         # By default the PSF is an ``ImagePsf``.
-        flat = mes.utils.buildObservation(
+        flat = mes.convert.buildObservation(
             modelPsf, Point2I(size // 2, size // 2), mCoadd
         )
         self.assertIsInstance(flat.psf, scl.ImagePsf)

@@ -24,10 +24,8 @@ import logging
 
 import lsst.afw.detection as afwDet
 import lsst.afw.image as afwImage
-import lsst.afw.math as afwMath
 import lsst.afw.table as afwTable
 import lsst.images as imgs
-import lsst.meas.algorithms as measAlg
 import lsst.pex.config as pexConfig
 import lsst.pipe.base as pipeBase
 import lsst.pipe.base.connectionTypes as cT
@@ -37,7 +35,7 @@ from lsst.images.cells import CellCoadd
 from deprecated.sphinx import deprecated
 from lsst.cell_coadds import StitchedPsf
 
-from . import utils
+from . import convert, utils
 from .deconvolve.diagnostics import _diagnostics
 from .deconvolve.kernel import calculateUpdateStep  # noqa: F401
 from .deconvolve.solver import _deconvolve
@@ -50,25 +48,6 @@ __all__ = [
     "DeconvolveExposureConfig",
     "DeconvolveExposureConnections",
 ]
-
-
-def scarletImagePsfToLsst(psf: scl.ImagePsf) -> measAlg.KernelPsf:
-    """Convert a scarlet lite `ImagePsf` to an LSST PSF.
-
-    Parameters
-    ----------
-    psf :
-        The PSF to convert. Only the first band is used.
-
-    Returns
-    -------
-    lsstPsf : `lsst.meas.algorithms.KernelPsf`
-        A spatially constant PSF with the same kernel image.
-    """
-    # FixedKernel requires an ImageD with odd dimensions.
-    kernelImage = afwImage.ImageD(np.ascontiguousarray(psf.data[0], dtype=np.float64))
-    kernel = afwMath.FixedKernel(kernelImage)
-    return measAlg.KernelPsf(kernel)
 
 
 @deprecated(
@@ -447,7 +426,7 @@ class DeconvolveExposureTask(pipeBase.PipelineTask):
             model_psf=scl.ImagePsf(model_psf[None]),
             convolution_mode="fft",
             bands=bands,
-            bbox=utils.bboxToScarletBox(coadd.getBBox()),
+            bbox=convert.bboxToScarletBox(coadd.getBBox()),
         )
         return observation
 
@@ -552,5 +531,5 @@ class DeconvolveExposureTask(pipeBase.PipelineTask):
             exposureInfo=exposureInfo,
             dtype=coadd.image.array.dtype,
         )
-        exposure.setPsf(scarletImagePsfToLsst(modelPsf))
+        exposure.setPsf(convert.scarletImagePsfToLsst(modelPsf))
         return exposure

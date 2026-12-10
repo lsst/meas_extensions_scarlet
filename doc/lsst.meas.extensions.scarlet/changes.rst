@@ -10,6 +10,29 @@ public API, persisted formats, or default behavior that users and downstream
 tasks observe. Purely internal fixes (docstring corrections, dead-code
 removal, logging tweaks, behavior-preserving refactors) are not listed here.
 
+.. _lsst.meas.extensions.scarlet-changes-DM-55150:
+
+DM-55150
+========
+
+Conversion functions moved to ``lsst.meas.extensions.scarlet.convert``
+----------------------------------------------------------------------
+
+The functions that convert between afw and scarlet lite data products
+are collected in the ``lsst.meas.extensions.scarlet.convert`` module.
+The names below are deprecated in their previous modules. Accessing one
+there emits a ``FutureWarning`` and returns the function from
+``convert``; the previous locations will be removed after v31.
+
+- From ``lsst.meas.extensions.scarlet.utils``: ``scarletBoxToBBox``,
+  ``bboxToScarletBox`` and ``buildObservation``.
+- From ``lsst.meas.extensions.scarlet.footprint``:
+  ``afwFootprintToScarlet``, ``scarletFootprintToAfw``,
+  ``scarletModelToHeavy`` and ``scarletFootprintsToPeakCatalog``.
+
+``convert`` also has ``scarletImagePsfToLsst``, which converts a scarlet
+lite ``ImagePsf`` to an ``lsst.meas.algorithms.KernelPsf``.
+
 .. _lsst.meas.extensions.scarlet-changes-DM-54841:
 
 DM-54841

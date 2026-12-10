@@ -41,8 +41,7 @@ from scipy import ndimage
 from lsst.utils.logging import PeriodicLogger
 from lsst.utils.timer import timeMethod
 
-from . import io, utils
-from .footprint import scarletFootprintToAfw
+from . import convert, io, utils
 from .source import IsolatedSource
 
 __all__ = ["deblend", "ScarletDeblendContext", "ScarletDeblendConfig", "ScarletDeblendTask"]
@@ -169,7 +168,7 @@ def _getDeconvolvedFootprints(
 
     # Create an indexed image of the footprints so that the value of a pixel
     # gives the index + 1 of the footprints that contain that pixel.
-    scarletBox = utils.bboxToScarletBox(bbox)
+    scarletBox = convert.bboxToScarletBox(bbox)
     footprintImage = scl.detect.footprints_to_image(footprints, scarletBox)
 
     # Ensure that there is a minimal footprint for all peaks
@@ -272,7 +271,7 @@ class ScarletDeblendContext:
         # monotonicity operator will resize itself.
         monotonicity = scl.operators.Monotonicity((101, 101))
         # Build the observation for the entire coadd
-        observation = utils.buildObservation(
+        observation = convert.buildObservation(
             modelPsf=modelPsf,
             psfCenter=mExposure.getBBox().getCenter(),
             mExposure=mExposure,
@@ -346,7 +345,7 @@ def deblend(
     """
     # Define the bounding boxes in lsst.geom.Box2I and lsst.scarlet.lite.Box
     footBox = footprint.getBBox()
-    bbox = utils.bboxToScarletBox(footBox)
+    bbox = convert.bboxToScarletBox(footBox)
 
     # Extract the observation that covers the footprint and make
     # a copy so that the changes don't affect the original observation.
@@ -1849,7 +1848,7 @@ class ScarletDeblendTask(pipeBase.Task):
         # Get the intersection of each deconvolved footprint with
         # the parent footprint.
         for index in footprintIndices:
-            _sclFootprint = scarletFootprintToAfw(sclFootprints[index])
+            _sclFootprint = convert.scarletFootprintToAfw(sclFootprints[index])
             intersection = afwFootprint.intersect(_sclFootprint, copyPeaks=True)
             if len(intersection.peaks) > 0:
                 self._addBlendRecord(

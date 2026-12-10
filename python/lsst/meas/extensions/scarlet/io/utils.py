@@ -52,8 +52,7 @@ from lsst.scarlet.lite import (
 )
 
 from ..metrics import setDeblenderMetrics
-from .. import utils
-from ..footprint import scarletModelToHeavy
+from .. import convert, utils
 from .hierarchical_blend_data import LsstHierarchicalBlendData
 from .model_data import LsstScarletModelData
 
@@ -288,7 +287,7 @@ def buildMonochromaticObservation(
     observation : `scarlet.lite.Observation`
         The observation for the entire image
     """
-    bbox = utils.scarletBoxToBBox(scarletBox)
+    bbox = convert.scarletBoxToBBox(scarletBox)
     bands = (band,)
 
     if imageForRedistribution is not None:
@@ -430,7 +429,7 @@ def updateBlendRecords(
     for source in blend.sources:
         sourceRecord = catalog.find(source.metadata["id"])
         # Set the Footprint
-        heavy = scarletModelToHeavy(
+        heavy = convert.scarletModelToHeavy(
             source=source,
             blend=blend,
             useFlux=useFlux,

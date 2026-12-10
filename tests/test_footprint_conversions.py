@@ -87,7 +87,7 @@ def _scarlet_circle_footprint(origin, diameter, peaks):
 class TestFootprintConversions(lsst.utils.tests.TestCase):
     """Round-trip tests for ``afwFootprintToScarlet``,
     ``scarletFootprintToAfw``, and ``scarletFootprintsToPeakCatalog``
-    in ``lsst.meas.extensions.scarlet.footprint``.
+    in ``lsst.meas.extensions.scarlet.convert``.
 
     Peaks live in afw as ``(getIx(), getIy(), getPeakValue())`` and in
     scarlet as ``(peak.x, peak.y, peak.flux)``. The conversion functions
@@ -108,7 +108,7 @@ class TestFootprintConversions(lsst.utils.tests.TestCase):
             (5, 4, 0.5),
         ]
         fp = _afw_circle_footprint((0, 0), diameter=7, peaks=peaks_in)
-        sf = mes.footprint.afwFootprintToScarlet(fp)
+        sf = mes.convert.afwFootprintToScarlet(fp)
         self.assertEqual(len(sf.peaks), len(peaks_in))
         for (x, y, v), p in zip(peaks_in, sf.peaks):
             self.assertEqual(p.y, y)
@@ -129,7 +129,7 @@ class TestFootprintConversions(lsst.utils.tests.TestCase):
             (4, 5, 0.5),
         ]
         sf = _scarlet_circle_footprint((0, 0), diameter=7, peaks=peaks_in)
-        fp = mes.footprint.scarletFootprintToAfw(sf)
+        fp = mes.convert.scarletFootprintToAfw(sf)
         self.assertEqual(len(fp.peaks), len(peaks_in))
         for (y, x, v), p in zip(peaks_in, fp.peaks):
             self.assertEqual(p.getIy(), y)
@@ -148,8 +148,8 @@ class TestFootprintConversions(lsst.utils.tests.TestCase):
             # is (-5, -3): (x - (-5), y - (-3)) == (3, 3).
             peaks=[(-2, 0, 7.0)],
         )
-        sf = mes.footprint.afwFootprintToScarlet(fp)
-        fp_back = mes.footprint.scarletFootprintToAfw(sf)
+        sf = mes.convert.afwFootprintToScarlet(fp)
+        fp_back = mes.convert.scarletFootprintToAfw(sf)
         self.assertEqual(fp_back.getBBox(), fp.getBBox())
         np.testing.assert_array_equal(
             fp_back.spans.asArray(), fp.spans.asArray()
@@ -167,10 +167,10 @@ class TestFootprintConversions(lsst.utils.tests.TestCase):
         # Empty isn't really a "circle" — the diameter that would
         # describe it is zero, so we build the empty Footprint directly.
         fp = afwFootprint(SpanSet())
-        sf = mes.footprint.afwFootprintToScarlet(fp)
+        sf = mes.convert.afwFootprintToScarlet(fp)
         self.assertEqual(tuple(int(s) for s in sf.bbox.shape), (0, 0))
         self.assertEqual(len(sf.peaks), 0)
-        fp_back = mes.footprint.scarletFootprintToAfw(sf)
+        fp_back = mes.convert.scarletFootprintToAfw(sf)
         self.assertEqual(len(fp_back.peaks), 0)
         # afw represents a degenerate footprint as min=(0,0),
         # max=(-1,-1); both round-trip endpoints agree on that.
@@ -189,8 +189,8 @@ class TestFootprintConversions(lsst.utils.tests.TestCase):
             (0, 3, 50.0),
         ]
         fp = _afw_circle_footprint((0, 0), diameter=7, peaks=peaks_in)
-        sf = mes.footprint.afwFootprintToScarlet(fp)
-        fp_back = mes.footprint.scarletFootprintToAfw(sf)
+        sf = mes.convert.afwFootprintToScarlet(fp)
+        fp_back = mes.convert.scarletFootprintToAfw(sf)
         self.assertEqual(fp_back.getBBox(), fp.getBBox())
         np.testing.assert_array_equal(
             fp_back.spans.asArray(), _circle_mask(7)
@@ -220,7 +220,7 @@ class TestFootprintConversions(lsst.utils.tests.TestCase):
             # == (3, 3).
             peaks=[(0, 1, 25.0)],
         )
-        catalog = mes.footprint.scarletFootprintsToPeakCatalog([sf1, sf2])
+        catalog = mes.convert.scarletFootprintsToPeakCatalog([sf1, sf2])
 
         # Default PeakTable schema columns; the function uses a "dummy
         # Footprint" internally and so picks up the default schema.
@@ -240,7 +240,7 @@ class TestFootprintConversions(lsst.utils.tests.TestCase):
 
 class TestScarletModelToHeavy(lsst.utils.tests.TestCase):
     """Tests for ``scarletModelToHeavy`` in
-    ``lsst.meas.extensions.scarlet.footprint``.
+    ``lsst.meas.extensions.scarlet.convert``.
     """
 
     def test_multiband_spanset_includes_negative_band_pixels(self):
@@ -284,7 +284,7 @@ class TestScarletModelToHeavy(lsst.utils.tests.TestCase):
         source = scl.Source([component])
         blend = scl.Blend(sources=[source], observation=observation)
 
-        heavy = mes.footprint.scarletModelToHeavy(source, blend, useFlux=False)
+        heavy = mes.convert.scarletModelToHeavy(source, blend, useFlux=False)
 
         bbox = heavy.getBBox()
         # The 3x3 model bbox contains the three non-zero pixels.

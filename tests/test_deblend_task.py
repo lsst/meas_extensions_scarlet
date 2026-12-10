@@ -960,7 +960,7 @@ class TestDeblendTask(lsst.utils.tests.TestCase):
                                 image_f.array, model
                             )
                         else:
-                            bbox = mes.utils.bboxToScarletBox(fp.getBBox())
+                            bbox = mes.convert.bboxToScarletBox(fp.getBBox())
                             model = blend.observation.convolve(
                                 source.get_model().project(bbox=bbox),
                                 mode="real",
