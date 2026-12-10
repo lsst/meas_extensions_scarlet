@@ -41,10 +41,10 @@ import lsst.meas.extensions.scarlet as mes
 import lsst.scarlet.lite as scl
 import lsst.utils.tests
 import numpy as np
+from lsst.meas.extensions.scarlet.deconvolve.kernel import _capKernelAmplitude
 from lsst.meas.extensions.scarlet.deconvolveExposureTask import (
     DeconvolveExposureTask,
     calculateUpdateStep,
-    _capKernelAmplitude,
     calculate_update_step,
 )
 from lsst.meas.extensions.scarlet import ScarletStitchedPsf
