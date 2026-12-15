@@ -33,13 +33,11 @@ import lsst.scarlet.lite as scl
 import numpy as np
 from lsst.images.cells import CellCoadd
 from deprecated.sphinx import deprecated
-from lsst.cell_coadds import StitchedPsf
 
 from . import convert, utils
 from .deconvolve.diagnostics import _diagnostics
 from .deconvolve.kernel import calculateUpdateStep  # noqa: F401
 from .deconvolve.solver import _deconvolve
-from .stitched_psf import ScarletStitchedPsf
 
 log = logging.getLogger(__name__)
 
@@ -55,7 +53,7 @@ __all__ = [
         "Use `calculateUpdateStep` instead, which calculates the step from "
         "the PSF. Will be removed after v31."
     ),
-    version="v30.0",
+    version="v31.0",
     category=FutureWarning,
 )
 def calculate_update_step(
@@ -180,7 +178,9 @@ class DeconvolveExposureConfig(
     """Configuration for DeconvolveExposureTask"""
 
     maxIter = pexConfig.Field[int](
-        doc="Maximum number of iterations",
+        doc="Maximum number of iterations. With FISTA and the default ``eRel`` "
+        "the fit usually runs for all of them, so this sets the runtime of "
+        "the task.",
         default=25,
     )
     minIter = pexConfig.Field[int](
@@ -188,7 +188,8 @@ class DeconvolveExposureConfig(
         default=5,
     )
     eRel = pexConfig.Field[float](
-        doc="Relative error threshold",
+        doc="Relative change in the loss below which the fit stops. This "
+        "only measures how fast the model is changing, not how good it is.",
         default=3e-3,
     )
     modelPsfSigma = pexConfig.Field[float](
@@ -231,9 +232,9 @@ class DeconvolveExposureConfig(
     useStitchedPsf = pexConfig.Field[bool](
         doc="Whether to convolve each cell of a cell-based coadd with its own "
         "PSF. This is more accurate than using the PSF at the center of the "
-        "image for every pixel, but much slower. Ignored for a coadd whose "
-        "PSF is not a ``StitchedPsf``.",
-        default=False,
+        "image for every pixel, but each iteration takes about 40% longer. "
+        "Ignored for a coadd whose PSF is not a ``StitchedPsf``.",
+        default=True,
     )
     useFista = pexConfig.Field[bool](
         doc="Whether to use FISTA (Beck & Teboulle 2009) in place of gradient "
@@ -244,8 +245,11 @@ class DeconvolveExposureConfig(
     capDiffKernel = pexConfig.Field[bool](
         doc="Whether to limit the amplitude of the Fourier transform of the "
         "difference kernel to one. A larger amplitude amplifies the noise "
-        "in the PSF and requires a smaller step. This is a prototype.",
-        default=False,
+        "in the PSF and requires a smaller step, which leaves that cell "
+        "less deconvolved than the others, or the whole image if the PSF "
+        "at its center is the noisy one. A kernel with an amplitude of one "
+        "(the most common case outside of crowded fields) is not changed.",
+        default=True,
     )
     useZeroInit = pexConfig.Field[bool](
         doc="Whether to initialize the deconvolved image with zeros in place "
@@ -383,52 +387,17 @@ class DeconvolveExposureTask(pipeBase.PipelineTask):
             Band of the coadd image.
 
         """
-        bands = (band,)
-        model_psf = scl.utils.integrated_circular_gaussian(sigma=self.config.modelPsfSigma)
-
-        # Give zero weight to non-finite pixels
-        weights = np.ones_like(coadd.image.array)
-        weights[~np.isfinite(coadd.image.array)] = 0
-
-        image = coadd.image.array.copy()
-        # Set non-finite pixels to zero
-        image[~np.isfinite(image)] = 0.0
-
-        coaddPsf = coadd.getPsf()
-        if self.config.useStitchedPsf and isinstance(coaddPsf, StitchedPsf):
-            # A StitchedPsf can be evaluated anywhere in the coadd, so the
-            # catalog is not needed to find a location with a valid PSF.
-            observedPsf: scl.Psf = ScarletStitchedPsf.from_stitched_psf(
-                {band: coaddPsf}, dtype=image.dtype
-            )
-        else:
-            psfCenter = coadd.getBBox().getCenter()
-            if catalog is not None:
-                psf, _, _ = utils.computeNearestPsf(coadd, catalog, band, psfCenter)
-                if psf is None:
-                    # There were no valid locations from
-                    # which a PSF could be obtained
-                    raise pipeBase.NoWorkFound("No valid PSF could be obtained for deconvolution")
-                psf = psf.array
-            else:
-                psf = coaddPsf.computeKernelImage(psfCenter).array
-            observedPsf = scl.ImagePsf(psf[None], bands=bands)
-
-        badPixels = coadd.mask.getPlaneBitMask(self.config.badMask)
-        mask = coadd.mask.array & badPixels
-        weights[mask > 0] = 0
-
-        observation = scl.Observation(
-            images=image[None],
-            variance=coadd.variance.array.copy()[None],
-            weights=weights[None],
-            psf=observedPsf,
-            model_psf=scl.ImagePsf(model_psf[None]),
-            convolution_mode="fft",
-            bands=bands,
-            bbox=convert.bboxToScarletBox(coadd.getBBox()),
+        return convert.buildObservation(
+            modelPsf=scl.utils.integrated_circular_gaussian(sigma=self.config.modelPsfSigma),
+            psfCenter=coadd.getBBox().getCenter(),
+            mExposure=afwImage.MultibandExposure.fromExposures([band], [coadd]),
+            badPixelMasks=self.config.badMask,
+            # Every valid pixel has the same weight in the deconvolution.
+            useWeights=False,
+            convolutionType="fft",
+            catalog=catalog,
+            useStitchedPsf=self.config.useStitchedPsf,
         )
-        return observation
 
     def _deconvolve(
         self,
@@ -482,14 +451,16 @@ class DeconvolveExposureTask(pipeBase.PipelineTask):
     ) -> afwImage.Exposure:
         """Convert a deconvolved image array to an Exposure.
 
-        The output exposure's mask is a deep copy of the input coadd's
-        mask, and its variance plane is fresh and filled with ``inf``.
-        Convolution-then-deconvolution alters the per-pixel noise
-        covariance, so the input coadd's variance no longer describes
-        the deconvolved pixel values; the infinite variance signals
-        "no information about the noise here" and naturally zero-weights
-        these pixels under any inverse-variance scheme. Downstream
-        consumers that need a variance plane must supply their own.
+        The mask and variance of the output exposure are deep copies of
+        the mask and variance of the input coadd.
+
+        The variance is an approximation. Deconvolution changes the noise
+        covariance of the pixels, so the variance of the coadd does not
+        describe the deconvolved pixel values exactly. It is kept because
+        the deconvolved image is convolved with a PSF when it is used, for
+        example as a template for difference imaging, and the variance of
+        the coadd is close enough for the result. This may be replaced by
+        a variance that is propagated through the deconvolution in the future.
 
         The PSF of the output exposure is the model PSF that the image was
         deconvolved to, not the PSF of the input coadd.
@@ -500,7 +471,7 @@ class DeconvolveExposureTask(pipeBase.PipelineTask):
             Deconvolved image array.
         coadd :
             Input coadd exposure; its image dtype, bbox, ``ExposureInfo``,
-            and mask contents are reused.
+            mask and variance are reused.
         modelPsf :
             The model PSF, which is attached to the output exposure.
         """
@@ -510,13 +481,10 @@ class DeconvolveExposureTask(pipeBase.PipelineTask):
             deep=False,
             dtype=coadd.image.array.dtype,
         )
-        # Deep-copy the mask and build a fresh inf-filled variance so
-        # the output exposure doesn't alias the input coadd's planes.
-        # The variance is deliberately invalidated because the input's
-        # variance does not describe the deconvolved pixel values.
+        # Deep-copy the mask and variance so the output exposure doesn't
+        # alias the input coadd's planes.
         mask = coadd.mask.clone()
-        variance = coadd.variance.Factory(coadd.variance.getBBox())
-        variance.array[:] = np.inf
+        variance = coadd.variance.clone()
         maskedImage = afwImage.MaskedImage(
             image=image,
             mask=mask,

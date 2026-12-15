@@ -25,9 +25,23 @@ import lsst.geom as geom
 import lsst.scarlet.lite as scl
 import numpy as np
 import lsst.meas.extensions.scarlet as mes
-from lsst.afw.detection import GaussianPsf
+from lsst.afw.detection import GaussianPsf, InvalidPsfError, Psf
 from lsst.cell_coadds import GridContainer, StitchedPsf, UniformGrid
 from lsst.skymap import Index2D
+
+
+class BadPsf(Psf):
+    """A PSF that is only valid at a single point."""
+
+    def __init__(self, validPoint: geom.Point2D, psf: GaussianPsf):
+        self.validPoint = validPoint
+        self.psf = psf
+        super().__init__()
+
+    def computeKernelImage(self, location: geom.Point2D):
+        if location == self.validPoint:
+            return self.psf.computeKernelImage(location)
+        raise InvalidPsfError(f"Invalid PSF at location {location}")
 
 
 class DeblenderTestModel:

@@ -34,7 +34,9 @@ import unittest.mock
 import warnings
 
 import lsst.afw.detection as afwDetection
+import lsst.afw.geom as afwGeom
 import lsst.afw.image as afwImage
+import lsst.afw.table as afwTable
 import lsst.geom as geom
 from lsst.afw.detection import GaussianPsf
 import lsst.meas.extensions.scarlet as mes
@@ -49,11 +51,12 @@ from lsst.meas.extensions.scarlet.deconvolveExposureTask import (
 )
 from lsst.meas.extensions.scarlet import ScarletStitchedPsf
 from lsst.meas.extensions.scarlet.scarletDeblendTask import ScarletDeblendTask
+from lsst.pipe.base import NoWorkFound
 from lsst.skymap import Index2D
 
 import pipeline
 from scenes import SCENES
-from utils import makeStitchedPsf
+from utils import BadPsf, makeStitchedPsf
 
 
 class TestDeconvolveTask(lsst.utils.tests.TestCase):
@@ -581,23 +584,11 @@ class TestDeconvolveTask(lsst.utils.tests.TestCase):
         self.assertNotAlmostEqual(legacy, calculateUpdateStep(observation))
 
     def test_model_to_exposure_decouples_mask_and_variance(self):
-        """``_modelToExposure`` detaches the output mask/variance from
-        the input coadd and invalidates the variance plane.
+        """``_modelToExposure`` copies the mask and variance of the input
+        coadd.
 
-        Convolution-then-deconvolution changes the per-pixel noise
-        covariance, so the input coadd's variance plane no longer
-        corresponds to the pixel values of the deconvolved model;
-        propagating it unchanged would advertise an incorrect variance
-        as if it were valid. The previous implementation also aliased
-        the output's mask and variance to the input coadd's by
-        reference, so any downstream mutation of the deconvolved
-        exposure's mask/variance would silently leak back into the
-        input.
-
-        The output exposure now carries (a) a deep-copied mask and
-        (b) a fresh ``inf``-filled variance plane signalling "no
-        information about the noise here". Regression test for finding
-        C-12 of the ``audits/audit-2026-05-05.md`` audit.
+        The output has the mask bits and the variance of the coadd, and
+        changing them in the output does not change the coadd.
         """
         bbox = geom.Box2I(geom.Point2I(0, 0), geom.Extent2I(16, 16))
         coadd = afwImage.ExposureF(bbox)
@@ -618,8 +609,7 @@ class TestDeconvolveTask(lsst.utils.tests.TestCase):
 
         # Pre-existing mask bits survive the copy.
         self.assertTrue(out.mask.array[0, 0] & edge_bit != 0)
-        # Variance plane is invalidated by filling with inf.
-        np.testing.assert_array_equal(out.variance.array, np.inf)
+        np.testing.assert_array_equal(out.variance.array, coadd.variance.array)
 
         # The output has the model PSF.
         outPsf = out.getPsf()
@@ -637,8 +627,8 @@ class TestDeconvolveTask(lsst.utils.tests.TestCase):
         self.assertEqual(coadd.getPsf().getSigma(), 1.0)
 
     def test_build_observation_stitched_psf(self):
-        """With ``useStitchedPsf``, a coadd carrying a ``StitchedPsf`` builds
-        a stitched observation.
+        """The default config builds a stitched observation for a coadd with
+        a ``StitchedPsf``.
 
         A coadd with any other PSF builds an ``ImagePsf``.
         """
@@ -650,9 +640,7 @@ class TestDeconvolveTask(lsst.utils.tests.TestCase):
         coadd.image.array[:] = rng.rand(size, size).astype(np.float32)
         coadd.variance.array[:] = 1.0
 
-        config = DeconvolveExposureTask.ConfigClass()
-        config.useStitchedPsf = True
-        task = DeconvolveExposureTask(config=config)
+        task = DeconvolveExposureTask()
 
         coadd.setPsf(makeStitchedPsf(sigma=1.2, cell=cell, grid=grid))
         observation = task._buildObservation(coadd, catalog=None, band="g")
@@ -664,9 +652,48 @@ class TestDeconvolveTask(lsst.utils.tests.TestCase):
         flat = task._buildObservation(coadd, catalog=None, band="g")
         self.assertIsInstance(flat.psf, scl.ImagePsf)
 
-    def test_build_observation_stitched_psf_default(self):
-        """The default config builds an ``ImagePsf`` for a coadd with a
-        ``StitchedPsf``.
+    def _makeBadPsfCoadd(self):
+        """Make a coadd with a PSF that is only valid at ``(5, 6)``."""
+        bbox = geom.Box2I(geom.Point2I(0, 0), geom.Extent2I(30, 30))
+        coadd = afwImage.ExposureF(bbox)
+        coadd.variance.array[:] = 1.0
+        psf = GaussianPsf(11, 11, 1.2)
+        coadd.setPsf(BadPsf(geom.Point2D(5, 6), psf))
+        return coadd, psf
+
+    def test_build_observation_no_valid_psf(self):
+        """There is no work to do if the PSF cannot be evaluated."""
+        coadd, _ = self._makeBadPsfCoadd()
+        task = DeconvolveExposureTask()
+        with self.assertRaises(NoWorkFound):
+            task._buildObservation(coadd, catalog=None, band="g")
+
+    def test_build_observation_psf_fallback_any_band(self):
+        """The PSF is evaluated at the nearest peak of the catalog, even if
+        that peak was not detected in the band of the coadd.
+        """
+        coadd, psf = self._makeBadPsfCoadd()
+        schema = afwTable.SourceTable.makeMinimalSchema()
+        peakSchema = afwDetection.PeakTable.makeMinimalSchema()
+        for band in "gr":
+            schema.addField(f"merge_footprint_{band}", type="Flag")
+            peakSchema.addField(f"merge_peak_{band}", type="Flag")
+        catalog = afwTable.SourceCatalog(afwTable.SourceTable.make(schema))
+        src = catalog.addNew()
+        footprint = afwDetection.Footprint(afwGeom.SpanSet(), peakSchema)
+        footprint.addPeak(5, 6, 1.0)
+        footprint.peaks["merge_peak_r"] = True
+        src.setFootprint(footprint)
+        src["merge_footprint_r"] = True
+
+        task = DeconvolveExposureTask()
+        observation = task._buildObservation(coadd, catalog=catalog, band="g")
+        expected = psf.computeKernelImage(geom.Point2D(5, 6)).array
+        np.testing.assert_array_almost_equal(observation.psf.data[0], expected)
+
+    def test_build_observation_stitched_psf_disabled(self):
+        """Without ``useStitchedPsf``, a coadd with a ``StitchedPsf`` builds
+        an ``ImagePsf``.
         """
         cell, grid = 15, 2
         size = cell * grid
@@ -677,7 +704,9 @@ class TestDeconvolveTask(lsst.utils.tests.TestCase):
         coadd.variance.array[:] = 1.0
         coadd.setPsf(makeStitchedPsf(sigma=1.2, cell=cell, grid=grid))
 
-        task = DeconvolveExposureTask()
+        config = DeconvolveExposureTask.ConfigClass()
+        config.useStitchedPsf = False
+        task = DeconvolveExposureTask(config=config)
         observation = task._buildObservation(coadd, catalog=None, band="g")
         self.assertIsInstance(observation.psf, scl.ImagePsf)
         self.assertNotIsInstance(observation.psf, ScarletStitchedPsf)

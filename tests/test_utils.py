@@ -36,19 +36,7 @@ from lsst.afw.table import SourceCatalog, SourceTable
 from lsst.geom import Extent2I, Point2D, Point2I
 from lsst.pipe.base import NoWorkFound
 
-from utils import makeStitchedPsf
-
-
-class BadPsf(Psf):
-    def __init__(self, validPoint: Point2D, psf: GaussianPsf):
-        self.validPoint = validPoint
-        self.psf = psf
-        super().__init__()
-
-    def computeKernelImage(self, location: Point2D):
-        if location == self.validPoint:
-            return self.psf.computeKernelImage(location)
-        raise InvalidPsfError(f"Invalid PSF at location {location}")
+from utils import BadPsf, makeStitchedPsf
 
 
 class MultiPointBadPsf(Psf):
@@ -426,6 +414,23 @@ class TestUtils(lsst.utils.tests.TestCase):
         self.assertIsInstance(flat.psf, scl.ImagePsf)
         self.assertNotIsInstance(flat.psf, mes.ScarletStitchedPsf)
         self.assertEqual(flat.psf.bands, bands)
+
+    def test_buildObservation_stitched_psf_dtype(self):
+        """The stitched PSF has the dtype of the coadd."""
+        cell, grid = 15, 2
+        size = cell * grid
+        modelPsf = scl.utils.integrated_circular_gaussian(sigma=0.8)
+        for dtype in (np.float32, np.float64):
+            with self.subTest(dtype=dtype):
+                masked = afwImage.MaskedImage(Extent2I(size, size), dtype=dtype)
+                coadd = afwImage.Exposure(masked, dtype=dtype)
+                coadd.variance.array[:] = 1.0
+                coadd.setPsf(makeStitchedPsf(sigma=1.2, cell=cell, grid=grid))
+                mCoadd = afwImage.MultibandExposure.fromExposures(("g",), [coadd])
+                observation = mes.convert.buildObservation(
+                    modelPsf.astype(dtype), Point2I(size // 2, size // 2), mCoadd, useStitchedPsf=True
+                )
+                self.assertEqual(observation.psf.dtype, dtype)
 
     def _generateGoodPsf(self, sigma: float = 1.0):
         # Generate a PSF and Image of the PSF

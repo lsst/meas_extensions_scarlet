@@ -343,7 +343,9 @@ def buildObservation(
     if useStitchedPsf and all(isinstance(psf, StitchedPsf) for psf in bandPsfs.values()):
         # A StitchedPsf can be evaluated anywhere in the coadd, so the
         # catalog is not needed to find a location with a valid PSF.
-        observedPsf: scl.Psf = ScarletStitchedPsf.from_stitched_psf(bandPsfs)
+        observedPsf: scl.Psf = ScarletStitchedPsf.from_stitched_psf(
+            bandPsfs, dtype=mExposure.image.array.dtype
+        )
     else:
         if catalog is None:
             psfModels, mExposure = computePsfKernelImage(mExposure, psfCenter)

@@ -137,9 +137,7 @@ def _getDeconvolvedFootprints(
         The configuration for the deblender.
     sigma :
         Per-band noise scale used to normalize the deconvolved image
-        before stacking. Must be sourced from the input coadd's
-        variance plane; the deconvolved exposure deliberately carries
-        an invalidated (zero-filled) variance.
+        before stacking, from the variance plane of the input coadd.
 
     Returns
     -------
@@ -291,9 +289,8 @@ class ScarletDeblendContext:
         else:
             deconvolved = deconvolved[bands]
 
-        # Detect footprints in the deconvolved image. The deconvolved
-        # exposure carries an invalidated (zero-filled) variance plane,
-        # so the per-band noise scale must come from the input coadd.
+        # Detect footprints in the deconvolved image, with the per-band
+        # noise scale of the input coadd.
         sigma = np.nanmedian(np.sqrt(mExposure.variance.array), axis=(1, 2))
 
         footprints, footprintImage = _getDeconvolvedFootprints(

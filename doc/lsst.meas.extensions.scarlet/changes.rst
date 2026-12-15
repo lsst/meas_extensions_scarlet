@@ -15,23 +15,43 @@ removal, logging tweaks, behavior-preserving refactors) are not listed here.
 DM-55150
 ========
 
-Conversion functions moved to ``lsst.meas.extensions.scarlet.convert``
-----------------------------------------------------------------------
+Deconvolution
+-------------
 
-The functions that convert between afw and scarlet lite data products
-are collected in the ``lsst.meas.extensions.scarlet.convert`` module.
-The names below are deprecated in their previous modules. Accessing one
-there emits a ``FutureWarning`` and returns the function from
-``convert``; the previous locations will be removed after v31.
+These changes affect the pixel values of the deconvolved exposures.
 
-- From ``lsst.meas.extensions.scarlet.utils``: ``scarletBoxToBBox``,
-  ``bboxToScarletBox`` and ``buildObservation``.
-- From ``lsst.meas.extensions.scarlet.footprint``:
-  ``afwFootprintToScarlet``, ``scarletFootprintToAfw``,
-  ``scarletModelToHeavy`` and ``scarletFootprintsToPeakCatalog``.
+- ``DeconvolveExposureTask`` fits each cell of a cell-based coadd with its
+  own PSF. Set ``useStitchedPsf=False`` to use a single PSF.
+- The fit uses FISTA (``useFista``) with a step calculated from the PSF, and
+  the defaults of ``maxIter``, ``minIter`` and ``eRel`` are 25, 5 and
+  ``3e-3``.
+- ``modelPsfSigma``, ``badMask``, ``capDiffKernel`` and ``useZeroInit`` are
+  new config options.
+- Deconvolved exposures have the model PSF and the variance of the input
+  coadd. The variance was previously ``inf``.
+- Diagnostics of the fit are written to the task metadata.
 
-``convert`` also has ``scarletImagePsfToLsst``, which converts a scarlet
-lite ``ImagePsf`` to an ``lsst.meas.algorithms.KernelPsf``.
+Deblender
+---------
+
+- ``ScarletDeblendConfig.useStitchedPsf`` (default ``False``) fits each cell
+  of a cell-based coadd with its own PSF.
+- ``utils.defaultBadPixelMasks``, the default of ``badMask``, includes
+  ``INEXACT_PSF``, ``REJECTED`` and ``INTRP``.
+
+API
+---
+
+- ``ScarletStitchedPsf`` is a scarlet lite ``Psf`` with one kernel per cell.
+- ``LsstScarletModelData.psf`` and ``model_psf`` are scarlet lite ``Psf``
+  objects, not arrays. Persisted models with an earlier schema can still be
+  read.
+- ``calculateUpdateStep`` takes ``safety`` and ``defaultStep`` in place of
+  ``minScale`` and ``defaultScale``.
+- The functions that convert between afw and scarlet lite objects moved from
+  ``utils`` and ``footprint`` to ``convert``. The previous locations, and
+  ``calculate_update_step``, are deprecated and will be removed after v31.
+- ``cell_coadds`` is a required dependency.
 
 .. _lsst.meas.extensions.scarlet-changes-DM-54841:
 
