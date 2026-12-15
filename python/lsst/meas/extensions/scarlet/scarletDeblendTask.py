@@ -280,6 +280,7 @@ class ScarletDeblendContext:
             useWeights=config.useWeights,
             convolutionType=config.convolutionType,
             catalog=catalog,
+            useStitchedPsf=config.useStitchedPsf,
         )
 
         # Create the deconvolved image
@@ -533,6 +534,13 @@ class ScarletDeblendConfig(pexConfig.Config):
         doc="Type of convolution to render the model to the observations.\n"
         "- 'fft': perform convolutions in Fourier space\n"
         "- 'real': peform convolutions in real space.",
+    )
+    useStitchedPsf = pexConfig.Field[bool](
+        default=False,
+        doc="Whether to convolve each cell of a cell-based coadd with its own "
+        "PSF. This is more accurate than using the PSF at the center of the "
+        "image for every pixel, but much slower. Ignored for coadds whose "
+        "PSF is not a ``StitchedPsf``.",
     )
     setSpectra = pexConfig.Field[bool](
         default=True,
@@ -1154,9 +1162,11 @@ class ScarletDeblendTask(pipeBase.Task):
 
         # Initialize the persistable ScarletModelData object
         modelData = io.LsstScarletModelData(
+            isolated={},
+            blends={},
             bands=context.observation.bands,
-            model_psf=context.observation.model_psf[0],
-            psf=context.observation.psfs,
+            model_psf=context.observation.model_psf,
+            psf=context.observation.psf,
         )
 
         if self.config.persistIsolated:

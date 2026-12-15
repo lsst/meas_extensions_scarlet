@@ -47,6 +47,7 @@ from lsst.afw.table import Schema, SchemaMapper, SourceCatalog, SourceTable
 from lsst.meas.algorithms import SourceDetectionTask
 from lsst.meas.extensions.scarlet.deconvolveExposureTask import DeconvolveExposureTask
 from lsst.meas.extensions.scarlet.scarletDeblendTask import ScarletDeblendTask
+from lsst.meas.extensions.scarlet.utils import defaultBadPixelMasks
 from lsst.pipe.base import Struct
 
 from scenes import Scene
@@ -260,6 +261,13 @@ def _build_psfs() -> tuple[tuple[GaussianPsf, ...], np.ndarray, np.ndarray]:
 
 # PSF objects built once at import time and shared across every scene.
 _PSFS, _MODEL_PSF, _IMAGE_PSF = _build_psfs()
+
+
+# The default afw mask planes do not include all of the planes that the tasks
+# use by default (e.g. INEXACT_PSF and REJECTED), so add them to every Mask
+# created after this module is imported.
+for _plane in defaultBadPixelMasks:
+    afwImage.Mask.addMaskPlane(_plane)
 
 
 # Memoization caches, one per stage. Keys are tuples of all upstream

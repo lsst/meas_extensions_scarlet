@@ -55,7 +55,7 @@ def _build_blend(source_specs):
         images=np.zeros(obs_shape, dtype=np.float32),
         variance=np.ones(obs_shape, dtype=np.float32),
         weights=np.ones(obs_shape, dtype=np.float32),
-        psfs=psfs,
+        psf=scl.ImagePsf(psfs, bands=BANDS),
         bands=BANDS,
     )
     sources = []

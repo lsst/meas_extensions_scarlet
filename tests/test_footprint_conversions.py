@@ -276,7 +276,7 @@ class TestScarletModelToHeavy(lsst.utils.tests.TestCase):
             images=np.zeros(obs_shape, dtype=np.float32),
             variance=np.ones(obs_shape, dtype=np.float32),
             weights=np.ones(obs_shape, dtype=np.float32),
-            psfs=psfs,
+            psf=scl.ImagePsf(psfs, bands=bands),
             bands=bands,
         )
         image = scl.Image(model_data, yx0=(0, 0), bands=bands)
