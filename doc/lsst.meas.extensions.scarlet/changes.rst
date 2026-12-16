@@ -29,6 +29,9 @@ These changes affect the pixel values of the deconvolved exposures.
   new config options.
 - Deconvolved exposures have the model PSF and the variance of the input
   coadd. The variance was previously ``inf``.
+- With ``imageType="future"`` the output is a ``CellCoadd``, not a
+  ``MaskedImage``. Everything except for the image and the PSF is the same as
+  the input coadd.
 - Diagnostics of the fit are written to the task metadata.
 
 Deblender

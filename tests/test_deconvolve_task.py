@@ -29,6 +29,7 @@ narrow model PSF only). The two existing tests cover the default
 ``multi-blend`` scene from ``pipeline.py``.
 """
 
+import tempfile
 import unittest
 import unittest.mock
 import warnings
@@ -37,6 +38,7 @@ import lsst.afw.detection as afwDetection
 import lsst.afw.geom as afwGeom
 import lsst.afw.image as afwImage
 import lsst.afw.table as afwTable
+import lsst.daf.butler.tests as butlerTests
 import lsst.geom as geom
 from lsst.afw.detection import GaussianPsf
 import lsst.meas.extensions.scarlet as mes
@@ -51,12 +53,16 @@ from lsst.meas.extensions.scarlet.deconvolveExposureTask import (
 )
 from lsst.meas.extensions.scarlet import ScarletStitchedPsf
 from lsst.meas.extensions.scarlet.scarletDeblendTask import ScarletDeblendTask
+from lsst.daf.butler import Butler
+from lsst.images.cells import CellCoadd, CellIJ
+from lsst.images.tests import assert_cell_coadds_equal
 from lsst.pipe.base import NoWorkFound
+from lsst.pipe.base.testUtils import makeQuantum, runTestQuantum
 from lsst.skymap import Index2D
 
 import pipeline
 from scenes import SCENES
-from utils import BadPsf, makeStitchedPsf
+from utils import BadPsf, makeCellCoadd, makeStitchedPsf
 
 
 class TestDeconvolveTask(lsst.utils.tests.TestCase):
@@ -769,6 +775,106 @@ class TestDeconvolveTask(lsst.utils.tests.TestCase):
         self.assertEqual(result.deconvolved.getBBox(), bbox)
         self.assertTrue(np.all(np.isfinite(result.deconvolved.image.array)))
         self.assertGreater(result.deconvolved.image.array[size // 2, size // 2], 0)
+
+    def _checkDeconvolvedCellCoadd(self, deconvolved, coadd):
+        """Check that only the image and the PSF of ``coadd`` changed."""
+        self.assertIsInstance(deconvolved, CellCoadd)
+        self.assertEqual(deconvolved.bbox, coadd.bbox)
+        self.assertEqual(deconvolved.unit, coadd.unit)
+        self.assertEqual(deconvolved.image.array.dtype, coadd.image.array.dtype)
+        self.assertTrue(np.all(np.isfinite(deconvolved.image.array)))
+        self.assertFalse(np.array_equal(deconvolved.image.array, coadd.image.array))
+
+        modelPsf = scl.utils.integrated_circular_gaussian(sigma=0.8)
+        self.assertEqual(deconvolved.psf.bounds, coadd.psf.bounds)
+        self.assertNotIn(CellIJ(i=1, j=1), list(deconvolved.psf.bounds.cell_indices()))
+        for cell in coadd.psf.bounds.cell_indices():
+            np.testing.assert_array_almost_equal(deconvolved.psf[cell].array, modelPsf)
+
+        # Everything else is compared by giving the output the image and PSF
+        # of the input.
+        expected = CellCoadd(
+            coadd.image,
+            mask=deconvolved.mask,
+            variance=deconvolved.variance,
+            mask_fractions=deconvolved.mask_fractions,
+            noise_realizations=deconvolved.noise_realizations,
+            sky_projection=deconvolved.sky_projection,
+            band=deconvolved.band,
+            psf=coadd.psf,
+            aperture_corrections=deconvolved.aperture_corrections,
+            patch=deconvolved.patch,
+            provenance=deconvolved.provenance,
+            backgrounds=deconvolved.backgrounds,
+        )
+        expected.metadata = deconvolved.metadata
+        assert_cell_coadds_equal(expected, coadd)
+        self.assertEqual(list(deconvolved.mask_fractions), ["REJECTED"])
+        self.assertEqual(len(deconvolved.noise_realizations), 1)
+        self.assertEqual(list(deconvolved.aperture_corrections), ["base_PsfFlux"])
+        for name in ("inputs", "contributions"):
+            table = getattr(deconvolved.provenance, name)
+            expectedTable = getattr(coadd.provenance, name)
+            self.assertEqual(set(table.colnames), set(expectedTable.colnames))
+            for column in ("instrument", "visit", "detector"):
+                self.assertEqual(list(table[column]), list(expectedTable[column]))
+
+    def test_deconvolve_cell_coadd(self):
+        """``run`` returns a ``CellCoadd`` for a ``CellCoadd`` and does not
+        change the input.
+        """
+        coadd = makeCellCoadd()
+        original = coadd.copy()
+        deconvolved = DeconvolveExposureTask().run(coadd, catalog=None, band="r").deconvolved
+        self._checkDeconvolvedCellCoadd(deconvolved, coadd)
+
+        deconvolved.image.array[:] = -1
+        deconvolved.variance.array[:] = -1
+        deconvolved.mask.array[:] = 0
+        deconvolved.metadata["key"] = "changed"
+        assert_cell_coadds_equal(coadd, original)
+        self.assertEqual(coadd.metadata["key"], "value")
+
+    def test_deconvolve_cell_coadd_without_provenance(self):
+        """A ``CellCoadd`` with no patch or provenance can be deconvolved."""
+        coadd = makeCellCoadd()
+        coadd = CellCoadd(
+            coadd.image, mask=coadd.mask, variance=coadd.variance, band="r", psf=coadd.psf
+        )
+        deconvolved = DeconvolveExposureTask().run(coadd, catalog=None, band="r").deconvolved
+        self.assertIsInstance(deconvolved, CellCoadd)
+        with self.assertRaises(AttributeError):
+            deconvolved.provenance
+
+    def test_run_quantum_cell_coadd(self):
+        """With ``imageType="future"`` a ``CellCoadd`` is read from and
+        written to the butler.
+        """
+        dataId = {"skymap": "skymap", "tract": 0, "patch": 0, "band": "r"}
+        config = DeconvolveExposureTask.ConfigClass()
+        config.useFootprints = False
+        config.imageType = "future"
+        task = DeconvolveExposureTask(config=config)
+        connections = config.connections.ConnectionsClass(config=config)
+        coadd = makeCellCoadd()
+
+        with tempfile.TemporaryDirectory() as root:
+            with Butler.from_config(Butler.makeRepo(root), writeable=True) as repo:
+                butlerTests.addDataIdValue(repo, "instrument", "LSSTCam")
+                butlerTests.addDataIdValue(repo, "physical_filter", "r_57", band="r")
+                butlerTests.addDataIdValue(repo, "skymap", "skymap")
+                butlerTests.addDataIdValue(repo, "tract", 0)
+                butlerTests.addDataIdValue(repo, "patch", 0)
+                for connection in (connections.coadd, connections.deconvolved):
+                    butlerTests.addDatasetType(
+                        repo, connection.name, set(dataId), connection.storageClass
+                    )
+                with butlerTests.makeTestCollection(repo, uniqueId=self.id()) as butler:
+                    butler.put(coadd, connections.coadd.name, dataId)
+                    quantum = makeQuantum(task, butler, dataId, {"coadd": dataId, "deconvolved": dataId})
+                    runTestQuantum(task, butler, quantum, mockRun=False)
+                    deconvolved = butler.get(connections.deconvolved.name, dataId)
+        self._checkDeconvolvedCellCoadd(deconvolved, coadd)
 
     def test_deconvolve_with_nan_input(self):
         """A NaN pixel in the input does not propagate to the

@@ -25,13 +25,13 @@ import logging
 import lsst.afw.detection as afwDet
 import lsst.afw.image as afwImage
 import lsst.afw.table as afwTable
-import lsst.images as imgs
 import lsst.pex.config as pexConfig
 import lsst.pipe.base as pipeBase
 import lsst.pipe.base.connectionTypes as cT
 import lsst.scarlet.lite as scl
 import numpy as np
-from lsst.images.cells import CellCoadd
+from lsst.images import Image
+from lsst.images.cells import CellCoadd, CellPointSpreadFunction
 from deprecated.sphinx import deprecated
 
 from . import convert, utils
@@ -161,7 +161,7 @@ class DeconvolveExposureConnections(
             self.inputs.remove("catalog")
         if config.imageType == "future":
             self.coadd = dataclasses.replace(self.coadd, storageClass="CellCoadd")
-            self.deconvolved = dataclasses.replace(self.deconvolved, storageClass="MaskedImageV2")
+            self.deconvolved = dataclasses.replace(self.deconvolved, storageClass="CellCoadd")
             del self.coadd_cell
             del self.background
         elif config.useCellCoadds:
@@ -223,7 +223,7 @@ class DeconvolveExposureConfig(
             ),
             "future": (
                 "Read a lsst.images.cells.CellCoadd via 'connections.coadd' and write an "
-                "lsst.images.MaskedImage.  The useCellCoadd option will be ignored."
+                "lsst.images.cells.CellCoadd.  The useCellCoadd option will be ignored."
             ),
         },
         optional=False,
@@ -326,15 +326,14 @@ class DeconvolveExposureTask(pipeBase.PipelineTask):
         -------
         deconvolved : `pipeBase.Struct`
             Deconvolved exposure (if an `lsst.afw.image.Exposure` is provided;
-            an `lsst.images.MaskedImage` if an `lsst.images.cells.CellCoadd`
-            is provided).
+            an `lsst.images.cells.CellCoadd` if an
+            `lsst.images.cells.CellCoadd` is provided).
         """
         futureInputImage = None
         if isinstance(coadd, CellCoadd):
             # For now we just convert the future CellCoadd into an Exposure for
-            # the bulk of the work, and convert the result back at the end (we
-            # just convert to MaskedImage because we don't need to duplicate
-            # the structured metadata). Converting the internals to use
+            # the bulk of the work, and attach the result to a copy of the
+            # CellCoadd at the end. Converting the internals to use
             # lsst.images types would be disruptive but could take advantage of
             # the fact that the lsst.images.CellPointSpreadFunction type knows
             # which cells are missing and could probably do a better job of
@@ -353,14 +352,10 @@ class DeconvolveExposureTask(pipeBase.PipelineTask):
 
         model, loss = self._deconvolve(observation, footprintImage=footprintImage)
 
-        deconvolved = self._modelToExposure(model.data[0], coadd, observation.model_psf)
-        if futureInputImage:
-            deconvolved = imgs.MaskedImage.from_legacy(
-                deconvolved.maskedImage,
-                unit=futureInputImage.unit,
-                plane_map=imgs.get_legacy_deep_coadd_mask_planes(),
-                sky_projection=futureInputImage.sky_projection,
-            )
+        if futureInputImage is not None:
+            deconvolved = self._modelToCellCoadd(model.data[0], futureInputImage, observation.model_psf)
+        else:
+            deconvolved = self._modelToExposure(model.data[0], coadd, observation.model_psf)
         return pipeBase.Struct(deconvolved=deconvolved, loss=loss)
 
     def _buildObservation(
@@ -501,3 +496,62 @@ class DeconvolveExposureTask(pipeBase.PipelineTask):
         )
         exposure.setPsf(convert.scarletImagePsfToLsst(modelPsf))
         return exposure
+
+    def _modelToCellCoadd(
+        self,
+        model: np.ndarray,
+        coadd: CellCoadd,
+        modelPsf: scl.ImagePsf,
+    ) -> CellCoadd:
+        """Convert a deconvolved image array to a CellCoadd.
+
+        Everything except for the image and the PSF is the same as the input
+        coadd. This includes the variance, which is an approximation (see
+        `_modelToExposure`), and the aperture corrections and noise
+        realizations, which describe the coadd before it was deconvolved.
+
+        Parameters
+        ----------
+        model :
+            Deconvolved image array.
+        coadd :
+            Input coadd.
+        modelPsf :
+            The model PSF, which is used for every cell that has a PSF in the
+            input coadd.
+
+        Returns
+        -------
+        deconvolved :
+            The deconvolved coadd.
+        """
+        bounds = coadd.psf.bounds
+        kernel = modelPsf.data[0]
+        # CellPointSpreadFunction requires NaN kernels for missing cells,
+        # which cell_indices does not include.
+        kernels = np.full(bounds.subgrid_size.as_tuple() + kernel.shape, np.nan, dtype=np.float64)
+        for cell in bounds.cell_indices():
+            index = cell - bounds.subgrid_start
+            kernels[index.i, index.j] = kernel
+
+        deconvolved = CellCoadd(
+            Image(
+                model.astype(coadd.image.array.dtype, copy=False),
+                bbox=coadd.bbox,
+                unit=coadd.unit,
+                sky_projection=coadd.sky_projection,
+            ),
+            mask=coadd.mask.copy(),
+            variance=coadd.variance.copy(),
+            mask_fractions=coadd.mask_fractions,
+            noise_realizations=coadd.noise_realizations,
+            band=coadd.band,
+            psf=CellPointSpreadFunction(kernels, bounds=bounds),
+            aperture_corrections=coadd.aperture_corrections,
+            # These properties raise AttributeError if the coadd has no value.
+            patch=getattr(coadd, "patch", None),
+            provenance=getattr(coadd, "provenance", None),
+            backgrounds=coadd.backgrounds.copy(),
+        )
+        deconvolved.metadata = coadd.metadata
+        return deconvolved

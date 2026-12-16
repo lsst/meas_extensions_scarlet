@@ -21,12 +21,33 @@
 
 from typing import Sequence
 
+import astropy.units as u
 import lsst.geom as geom
 import lsst.scarlet.lite as scl
 import numpy as np
 import lsst.meas.extensions.scarlet as mes
 from lsst.afw.detection import GaussianPsf, InvalidPsfError, Psf
 from lsst.cell_coadds import GridContainer, StitchedPsf, UniformGrid
+from lsst.images import (
+    YX,
+    Box,
+    Image,
+    MaskSchema,
+    Polygon,
+    TractFrame,
+    get_legacy_deep_coadd_mask_planes,
+)
+from lsst.images.cells import (
+    CellCoadd,
+    CellField,
+    CellGrid,
+    CellGridBounds,
+    CellIJ,
+    CellPointSpreadFunction,
+    CoaddProvenance,
+    PatchDefinition,
+)
+from lsst.images.tests import make_random_sky_projection
 from lsst.skymap import Index2D
 
 
@@ -151,6 +172,76 @@ def makeStitchedPsf(
         for ix in range(grid):
             images[Index2D(x=ix, y=iy)] = kernelImage
     return StitchedPsf(images, uniformGrid)
+
+
+def makeCellCoadd(cell: int = 15, grid: int = 2) -> CellCoadd:
+    """Build a ``lsst.images.cells.CellCoadd`` with one bright pixel.
+
+    Parameters
+    ----------
+    cell :
+        The side length of each (square) grid cell.
+    grid :
+        The number of cells along each axis, at least 2.
+
+    Returns
+    -------
+    result :
+        An r-band coadd of two LSSTCam visits that has every optional
+        component. The last cell is missing.
+    """
+    size = cell * grid
+    bbox = Box.factory[0:size, 0:size]
+    cellGrid = CellGrid(bbox=bbox, cell_shape=YX(y=cell, x=cell))
+    kernel = GaussianPsf(11, 11, 1.4).computeKernelImage(geom.Point2D(0, 0)).array
+    image = np.zeros((size, size), dtype=np.float32)
+    image[size // 2, size // 2] = 100
+
+    last = CellIJ(i=grid - 1, j=grid - 1)
+    bounds = CellGridBounds(grid=cellGrid, bbox=bbox, missing=frozenset([last]))
+    kernels = np.tile(kernel, (grid, grid, 1, 1))
+    kernels[last.i, last.j] = np.nan
+    apCorr = np.full((grid, grid), 1.1)
+    apCorr[last.i, last.j] = np.nan
+
+    inputs = CoaddProvenance.make_empty_input_table(2)
+    inputs["instrument"] = "LSSTCam"
+    inputs["physical_filter"] = "r_57"
+    inputs["visit"] = [2025052000101, 2025052000102]
+    inputs["detector"] = [1, 94]
+    inputs["day_obs"] = 20250520
+    for n in range(len(inputs)):
+        inputs["polygon"][n] = Polygon(x_vertices=[0, size, size, 0], y_vertices=[0, 0, size, size])
+    contributions = CoaddProvenance.make_empty_contribution_table(3)
+    contributions["instrument"] = "LSSTCam"
+    contributions["visit"] = [2025052000101, 2025052000101, 2025052000102]
+    contributions["detector"] = [1, 1, 94]
+    contributions["cell_i"] = [0, 0, 1]
+    contributions["cell_j"] = [0, 1, 0]
+    contributions["weight"] = [0.25, 0.25, 0.75]
+
+    coadd = CellCoadd(
+        Image(
+            image,
+            bbox=bbox,
+            unit=u.nJy,
+            sky_projection=make_random_sky_projection(
+                np.random.default_rng(0), TractFrame(skymap="skymap", tract=0, bbox=bbox), bbox
+            ),
+        ),
+        mask_schema=MaskSchema(list(get_legacy_deep_coadd_mask_planes().values())),
+        variance=Image(np.ones_like(image), bbox=bbox, unit=u.nJy**2),
+        band="r",
+        mask_fractions={"REJECTED": Image(np.full_like(image, 0.1), bbox=bbox)},
+        noise_realizations=[Image(np.ones_like(image), bbox=bbox)],
+        psf=CellPointSpreadFunction(kernels, bounds=bounds),
+        aperture_corrections={"base_PsfFlux": CellField(bounds, apCorr)},
+        patch=PatchDefinition(id=0, index=YX(y=0, x=0), inner_bbox=bbox, cells=cellGrid),
+        provenance=CoaddProvenance(inputs=inputs, contributions=contributions),
+    )
+    coadd.mask.set("SATURATED", coadd.image.array > 0)
+    coadd.metadata["key"] = "value"
+    return coadd
 
 
 def initData(
