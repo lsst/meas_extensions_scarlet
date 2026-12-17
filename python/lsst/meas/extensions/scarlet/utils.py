@@ -1,11 +1,12 @@
 import logging
 import warnings
+from typing import Any
 
 import lsst.geom as geom
 import lsst.scarlet.lite as scl
 import numpy as np
 from scipy.signal import convolve
-from lsst.afw.detection import InvalidPsfError, Footprint as afwFootprint
+from lsst.afw.detection import InvalidPsfError
 from lsst.afw.image import (
     IncompleteDataError,
     MultibandExposure,
@@ -15,71 +16,40 @@ from lsst.afw.image import (
 from lsst.afw.image.utils import projectImage
 from lsst.afw.table import SourceCatalog
 from lsst.geom import Box2I, Point2D, Point2I
-from lsst.pipe.base import NoWorkFound
 
 logger = logging.getLogger(__name__)
 
 __all__ = [
     "defaultBadPixelMasks",
-    "scarletBoxToBBox",
-    "bboxToScarletBox",
     "nonzeroBandSupport",
     "multiband_convolve",
     "computePsfKernelImage",
     "computeNearestPsf",
     "computeNearestPsfMultiBand",
-    "buildObservation",
     "calcChi2",
 ]
 
-defaultBadPixelMasks = ["BAD", "NO_DATA", "SAT", "SUSPECT", "EDGE"]
+defaultBadPixelMasks = ["BAD", "NO_DATA", "SAT", "SUSPECT", "EDGE", "INEXACT_PSF", "REJECTED", "INTRP"]
 
 
-def scarletBoxToBBox(box: scl.Box, xy0: geom.Point2I = geom.Point2I()) -> geom.Box2I:
-    """Convert a scarlet_lite Box into a Box2I.
-
-    Parameters
-    ----------
-    box:
-        The scarlet bounding box to convert.
-    xy0:
-        An additional offset to add to the scarlet box.
-        This is common since scarlet sources have an origin of
-        `(0,0)` at the lower left corner of the blend while
-        the blend itself is likely to have an offset in the
-        `Exposure`.
-
-    Returns
-    -------
-    bbox:
-        The converted bounding box.
-    """
-    xy0 = geom.Point2I(box.origin[-1] + xy0.x, box.origin[-2] + xy0.y)
-    extent = geom.Extent2I(box.shape[-1], box.shape[-2])
-    return geom.Box2I(xy0, extent)
+# Functions that moved to `lsst.meas.extensions.scarlet.convert`.
+_MOVED_TO_CONVERT = ("scarletBoxToBBox", "bboxToScarletBox", "buildObservation")
 
 
-def bboxToScarletBox(bbox: geom.Box2I, xy0: geom.Point2I = geom.Point2I()) -> scl.Box:
-    """Convert a Box2I into a scarlet_lite Box.
+def __getattr__(name: str) -> Any:
+    if name in _MOVED_TO_CONVERT:
+        # Imported here because convert imports this module.
+        from . import convert
 
-    Parameters
-    ----------
-    bbox:
-        The Box2I to convert into a scarlet `Box`.
-    xy0:
-        An overall offset to subtract from the `Box2I`.
-        This is common in blends, where `xy0` is the minimum pixel
-        location of the blend and `bbox` is the box containing
-        a source in the blend.
-
-    Returns
-    -------
-    box:
-        A scarlet `Box` that is more useful for slicing image data
-        as a numpy array.
-    """
-    origin = (bbox.getMinY() - xy0.y, bbox.getMinX() - xy0.x)
-    return scl.Box((bbox.getHeight(), bbox.getWidth()), origin)
+        warnings.warn(
+            f"`lsst.meas.extensions.scarlet.utils.{name}` is deprecated; use "
+            f"`lsst.meas.extensions.scarlet.convert.{name}` instead. "
+            "Will be removed after v31.",
+            FutureWarning,
+            stacklevel=2,
+        )
+        return getattr(convert, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def nonzeroBandSupport(data: np.ndarray) -> np.ndarray:
@@ -459,106 +429,6 @@ def computeNearestPsfMultiBand(
             mExposure = MultibandExposure.fromExposures(bandsKept, [mExposure])
 
     return mPsf.array, mExposure
-
-
-def buildObservation(
-    modelPsf: np.ndarray,
-    psfCenter: tuple[int, int] | geom.Point2I | geom.Point2D,
-    mExposure: MultibandExposure,
-    badPixelMasks: list[str] | None = None,
-    footprint: afwFootprint = None,
-    useWeights: bool = True,
-    convolutionType: str = "real",
-    catalog: SourceCatalog | None = None,
-) -> scl.Observation:
-    """Generate an Observation from a set of arguments.
-
-    Make the generation and reconstruction of a scarlet model consistent
-    by building an `Observation` from a set of arguments.
-
-    Parameters
-    ----------
-    modelPsf :
-        The 2D model of the PSF in the partially deconvolved space.
-    psfCenter :
-        The location `(x, y)` used as the center of the PSF.
-    mExposure :
-        The multi-band exposure that the model represents.
-        If `mExposure` is `None` then no image, variance, or weights are
-        attached to the observation.
-    footprint :
-        The footprint that is being fit.
-        If `footprint` is `None` then the weights are not updated to mask
-        out pixels not contained in the footprint.
-    badPixelMasks :
-        The keys from the bit mask plane used to mask out pixels
-        during the fit.
-        If `badPixelMasks` is `None` then the default values from
-        `ScarletDeblendConfig.badMask` are used.
-    useWeights :
-        Whether or not fitting should use inverse variance weights to
-        calculate the log-likelihood.
-    convolutionType :
-        The type of convolution to use (either "real" or "fft").
-        When reconstructing an image it is advised to use "real" to avoid
-        polluting the footprint with artifacts from the fft.
-    catalog :
-        A source catalog to use for PSFs that cannot be determined at
-        the center of the image.
-
-    Returns
-    -------
-    observation:
-        The observation constructed from the input parameters.
-    """
-    # Initialize the observed PSFs
-    if not isinstance(psfCenter, geom.Point2D):
-        psfCenter = geom.Point2D(*psfCenter)
-    if catalog is None:
-        psfModels, mExposure = computePsfKernelImage(mExposure, psfCenter)
-    else:
-        psfModels, mExposure = computeNearestPsfMultiBand(mExposure, psfCenter, catalog)
-
-    if psfModels is None:
-        raise NoWorkFound("No valid PSF could be obtained for building the observation")
-
-    # Use the inverse variance as the weights
-    if useWeights:
-        # Zero/NaN variance produces inf/NaN weights here; the next line
-        # zeros them deliberately. Silence the spurious RuntimeWarnings
-        # the division would otherwise emit on those pixels.
-        with np.errstate(divide="ignore", invalid="ignore"):
-            weights = 1 / mExposure.variance.array
-        weights[~np.isfinite(weights)] = 0
-    else:
-        weights = np.ones_like(mExposure.image.array)
-
-    # Mask out bad pixels
-    if badPixelMasks is None:
-        badPixelMasks = defaultBadPixelMasks
-    badPixels = mExposure.mask.getPlaneBitMask(badPixelMasks)
-    mask = mExposure.mask.array & badPixels
-    weights[mask > 0] = 0
-
-    if footprint is not None:
-        # Mask out the pixels outside the footprint
-        weights *= footprint.spans.asArray()
-
-    # Mask out non-finite pixels
-    image = mExposure.image.array.copy()
-    weights[~np.isfinite(image)] = 0
-    image[~np.isfinite(image)] = 0
-
-    return scl.Observation(
-        images=image,
-        variance=mExposure.variance.array,
-        weights=weights,
-        psfs=psfModels,
-        model_psf=modelPsf[None, :, :],
-        convolution_mode=convolutionType,
-        bands=mExposure.bands,
-        bbox=bboxToScarletBox(mExposure.getBBox()),
-    )
 
 
 def calcChi2(

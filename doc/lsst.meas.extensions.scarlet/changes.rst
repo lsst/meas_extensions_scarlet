@@ -10,6 +10,52 @@ public API, persisted formats, or default behavior that users and downstream
 tasks observe. Purely internal fixes (docstring corrections, dead-code
 removal, logging tweaks, behavior-preserving refactors) are not listed here.
 
+.. _lsst.meas.extensions.scarlet-changes-DM-55150:
+
+DM-55150
+========
+
+Deconvolution
+-------------
+
+These changes affect the pixel values of the deconvolved exposures.
+
+- ``DeconvolveExposureTask`` fits each cell of a cell-based coadd with its
+  own PSF. Set ``useStitchedPsf=False`` to use a single PSF.
+- The fit uses FISTA (``useFista``) with a step calculated from the PSF, and
+  the defaults of ``maxIter``, ``minIter`` and ``eRel`` are 25, 5 and
+  ``3e-3``.
+- ``modelPsfSigma``, ``badMask``, ``capDiffKernel`` and ``useZeroInit`` are
+  new config options.
+- Deconvolved exposures have the model PSF and the variance of the input
+  coadd. The variance was previously ``inf``.
+- With ``imageType="future"`` the output is a ``CellCoadd``, not a
+  ``MaskedImage``. Everything except for the image and the PSF is the same as
+  the input coadd.
+- Diagnostics of the fit are written to the task metadata.
+
+Deblender
+---------
+
+- ``ScarletDeblendConfig.useStitchedPsf`` (default ``False``) fits each cell
+  of a cell-based coadd with its own PSF.
+- ``utils.defaultBadPixelMasks``, the default of ``badMask``, includes
+  ``INEXACT_PSF``, ``REJECTED`` and ``INTRP``.
+
+API
+---
+
+- ``ScarletStitchedPsf`` is a scarlet lite ``Psf`` with one kernel per cell.
+- ``LsstScarletModelData.psf`` and ``model_psf`` are scarlet lite ``Psf``
+  objects, not arrays. Persisted models with an earlier schema can still be
+  read.
+- ``calculateUpdateStep`` takes ``safety`` and ``defaultStep`` in place of
+  ``minScale`` and ``defaultScale``.
+- The functions that convert between afw and scarlet lite objects moved from
+  ``utils`` and ``footprint`` to ``convert``. The previous locations, and
+  ``calculate_update_step``, are deprecated and will be removed after v31.
+- ``cell_coadds`` is a required dependency.
+
 .. _lsst.meas.extensions.scarlet-changes-DM-54841:
 
 DM-54841

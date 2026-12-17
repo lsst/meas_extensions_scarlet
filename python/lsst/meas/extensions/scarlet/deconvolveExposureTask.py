@@ -25,16 +25,19 @@ import logging
 import lsst.afw.detection as afwDet
 import lsst.afw.image as afwImage
 import lsst.afw.table as afwTable
-import lsst.images as imgs
 import lsst.pex.config as pexConfig
 import lsst.pipe.base as pipeBase
 import lsst.pipe.base.connectionTypes as cT
 import lsst.scarlet.lite as scl
 import numpy as np
-from lsst.images.cells import CellCoadd
+from lsst.images import Image
+from lsst.images.cells import CellCoadd, CellPointSpreadFunction
 from deprecated.sphinx import deprecated
 
-from . import utils
+from . import convert, utils
+from .deconvolve.diagnostics import _diagnostics
+from .deconvolve.kernel import calculateUpdateStep  # noqa: F401
+from .deconvolve.solver import _deconvolve
 
 log = logging.getLogger(__name__)
 
@@ -45,10 +48,18 @@ __all__ = [
 ]
 
 
-def calculateUpdateStep(
+@deprecated(
+    reason=(
+        "Use `calculateUpdateStep` instead, which calculates the step from "
+        "the PSF. Will be removed after v31."
+    ),
+    version="v31.0",
+    category=FutureWarning,
+)
+def calculate_update_step(
     observation: scl.Observation,
-    minScale: float = 0.01,
-    defaultScale: float = 0.1,
+    min_scale: float = 0.01,
+    default_scale: float = 0.1,
 ) -> float:
     """Calculate the scale factor for the update step in deconvolution.
 
@@ -61,10 +72,10 @@ def calculateUpdateStep(
     observation :
         Scarlet lite Observation.
 
-    minScale :
+    min_scale :
         Minimum allowed scale factor.
 
-    defaultScale :
+    default_scale :
         Default scale factor to return if noise level is non-finite.
 
     Returns
@@ -79,12 +90,12 @@ def calculateUpdateStep(
     noiseLevel = observation.noise_rms[0]
     # Guard against non-finite or non-positive noise levels
     if noiseLevel <= 0 or not np.isfinite(noiseLevel):
-        return defaultScale
+        return default_scale
     image = observation.images.data[0]
     validMask = observation.weights.data[0] > 0
     validPixels = np.sum(validMask)
     if validPixels == 0:
-        return defaultScale
+        return default_scale
     signalMask = (image > 3*noiseLevel) & validMask
     signalPixels = np.sum(signalMask)
     sparsity = signalPixels / validPixels
@@ -98,26 +109,7 @@ def calculateUpdateStep(
     # Scale factor that decreases with sparsity and increases with SNR
     scale = min(1.0, (sparsity * np.sqrt(snr)) / 0.1)
 
-    return max(minScale, scale)
-
-
-@deprecated(
-    reason=(
-        "Use `calculateUpdateStep` instead; the snake_case name is kept "
-        "as a shim. Will be removed after v31."
-    ),
-    version="v30.0",
-    category=FutureWarning,
-)
-def calculate_update_step(
-    observation: scl.Observation,
-    min_scale: float = 0.01,
-    default_scale: float = 0.1,
-) -> float:
-    """Deprecated snake_case alias for `calculateUpdateStep`."""
-    return calculateUpdateStep(
-        observation, minScale=min_scale, defaultScale=default_scale,
-    )
+    return max(min_scale, scale)
 
 
 class DeconvolveExposureConnections(
@@ -169,7 +161,7 @@ class DeconvolveExposureConnections(
             self.inputs.remove("catalog")
         if config.imageType == "future":
             self.coadd = dataclasses.replace(self.coadd, storageClass="CellCoadd")
-            self.deconvolved = dataclasses.replace(self.deconvolved, storageClass="MaskedImageV2")
+            self.deconvolved = dataclasses.replace(self.deconvolved, storageClass="CellCoadd")
             del self.coadd_cell
             del self.background
         elif config.useCellCoadds:
@@ -186,21 +178,31 @@ class DeconvolveExposureConfig(
     """Configuration for DeconvolveExposureTask"""
 
     maxIter = pexConfig.Field[int](
-        doc="Maximum number of iterations",
-        default=100,
+        doc="Maximum number of iterations. With FISTA and the default ``eRel`` "
+        "the fit usually runs for all of them, so this sets the runtime of "
+        "the task.",
+        default=25,
     )
     minIter = pexConfig.Field[int](
         doc="Minimum number of iterations",
-        default=10,
+        default=5,
     )
     eRel = pexConfig.Field[float](
-        doc="Relative error threshold",
-        default=1e-3,
+        doc="Relative change in the loss below which the fit stops. This "
+        "only measures how fast the model is changing, not how good it is.",
+        default=3e-3,
+    )
+    modelPsfSigma = pexConfig.Field[float](
+        default=0.8, doc="Sigma of the Gaussian model PSF, in pixels."
     )
     backgroundThreshold = pexConfig.Field[float](
         default=0,
         doc="Threshold for background subtraction. "
         "Pixels in the fit below this threshold will be set to zero",
+    )
+    badMask = pexConfig.ListField[str](
+        default=utils.defaultBadPixelMasks,
+        doc="Mask planes of the pixels that are given zero weight in the fit.",
     )
     useFootprints = pexConfig.Field[bool](
         default=True,
@@ -221,11 +223,38 @@ class DeconvolveExposureConfig(
             ),
             "future": (
                 "Read a lsst.images.cells.CellCoadd via 'connections.coadd' and write an "
-                "lsst.images.MaskedImage.  The useCellCoadd option will be ignored."
+                "lsst.images.cells.CellCoadd.  The useCellCoadd option will be ignored."
             ),
         },
         optional=False,
         default="legacy",
+    )
+    useStitchedPsf = pexConfig.Field[bool](
+        doc="Whether to convolve each cell of a cell-based coadd with its own "
+        "PSF. This is more accurate than using the PSF at the center of the "
+        "image for every pixel, but each iteration takes about 40% longer. "
+        "Ignored for a coadd whose PSF is not a ``StitchedPsf``.",
+        default=True,
+    )
+    useFista = pexConfig.Field[bool](
+        doc="Whether to use FISTA (Beck & Teboulle 2009) in place of gradient "
+        "ascent. FISTA converges in fewer iterations but requires a "
+        "constant step, so the step is not halved when the loss increases.",
+        default=True,
+    )
+    capDiffKernel = pexConfig.Field[bool](
+        doc="Whether to limit the amplitude of the Fourier transform of the "
+        "difference kernel to one. A larger amplitude amplifies the noise "
+        "in the PSF and requires a smaller step, which leaves that cell "
+        "less deconvolved than the others, or the whole image if the PSF "
+        "at its center is the noisy one. A kernel with an amplitude of one "
+        "(the most common case outside of crowded fields) is not changed.",
+        default=True,
+    )
+    useZeroInit = pexConfig.Field[bool](
+        doc="Whether to initialize the deconvolved image with zeros in place "
+        "of the observed image.",
+        default=False,
     )
 
 
@@ -297,15 +326,14 @@ class DeconvolveExposureTask(pipeBase.PipelineTask):
         -------
         deconvolved : `pipeBase.Struct`
             Deconvolved exposure (if an `lsst.afw.image.Exposure` is provided;
-            an `lsst.images.MaskedImage` if an `lsst.images.cells.CellCoadd`
-            is provided).
+            an `lsst.images.cells.CellCoadd` if an
+            `lsst.images.cells.CellCoadd` is provided).
         """
         futureInputImage = None
         if isinstance(coadd, CellCoadd):
             # For now we just convert the future CellCoadd into an Exposure for
-            # the bulk of the work, and convert the result back at the end (we
-            # just convert to MaskedImage because we don't need to duplicate
-            # the structured metadata). Converting the internals to use
+            # the bulk of the work, and attach the result to a copy of the
+            # CellCoadd at the end. Converting the internals to use
             # lsst.images types would be disruptive but could take advantage of
             # the fact that the lsst.images.CellPointSpreadFunction type knows
             # which cells are missing and could probably do a better job of
@@ -317,29 +345,17 @@ class DeconvolveExposureTask(pipeBase.PipelineTask):
             coadd = coadd.to_legacy()
         observation = self._buildObservation(coadd, catalog, band)
 
-        # Build the per-pixel footprint mask from the catalog, if one
-        # was supplied, so the deconvolution loop only needs to know
-        # about the mask itself rather than how it was derived.
         if catalog is not None:
-            bbox = coadd.getBBox()
-            width, height = bbox.getDimensions()
-            x0, y0 = bbox.getMin()
-            footprintImage = afwDet.footprintsToNumpy(
-                catalog, shape=(height, width), xy0=(x0, y0)
-            )
+            footprintImage = afwDet.footprintsToNumpy(catalog, bbox=coadd.getBBox())
         else:
             footprintImage = None
 
         model, loss = self._deconvolve(observation, footprintImage=footprintImage)
 
-        deconvolved = self._modelToExposure(model.data[0], coadd)
-        if futureInputImage:
-            deconvolved = imgs.MaskedImage.from_legacy(
-                deconvolved.maskedImage,
-                unit=futureInputImage.unit,
-                plane_map=imgs.get_legacy_deep_coadd_mask_planes(),
-                sky_projection=futureInputImage.sky_projection,
-            )
+        if futureInputImage is not None:
+            deconvolved = self._modelToCellCoadd(model.data[0], futureInputImage, observation.model_psf)
+        else:
+            deconvolved = self._modelToExposure(model.data[0], coadd, observation.model_psf)
         return pipeBase.Struct(deconvolved=deconvolved, loss=loss)
 
     def _buildObservation(
@@ -366,43 +382,17 @@ class DeconvolveExposureTask(pipeBase.PipelineTask):
             Band of the coadd image.
 
         """
-        bands = (band,)
-        model_psf = scl.utils.integrated_circular_gaussian(sigma=0.8)
-
-        # Give zero weight to non-finite pixels
-        weights = np.ones_like(coadd.image.array)
-        weights[~np.isfinite(coadd.image.array)] = 0
-
-        image = coadd.image.array.copy()
-        # Set non-finite pixels to zero
-        image[~np.isfinite(image)] = 0.0
-        psfCenter = coadd.getBBox().getCenter()
-        if catalog is not None:
-            psf, _, _ = utils.computeNearestPsf(coadd, catalog, band, psfCenter)
-            if psf is None:
-                # There were no valid locations from
-                # which a PSF could be obtained
-                raise pipeBase.NoWorkFound("No valid PSF could be obtained for deconvolution")
-            psf = psf.array
-        else:
-            psf = coadd.getPsf().computeKernelImage(psfCenter).array
-
-        badPixelMasks = utils.defaultBadPixelMasks
-        badPixels = coadd.mask.getPlaneBitMask(badPixelMasks)
-        mask = coadd.mask.array & badPixels
-        weights[mask > 0] = 0
-
-        observation = scl.Observation(
-            images=image[None],
-            variance=coadd.variance.array.copy()[None],
-            weights=weights[None],
-            psfs=psf[None],
-            model_psf=model_psf[None],
-            convolution_mode="fft",
-            bands=bands,
-            bbox=utils.bboxToScarletBox(coadd.getBBox()),
+        return convert.buildObservation(
+            modelPsf=scl.utils.integrated_circular_gaussian(sigma=self.config.modelPsfSigma),
+            psfCenter=coadd.getBBox().getCenter(),
+            mExposure=afwImage.MultibandExposure.fromExposures([band], [coadd]),
+            badPixelMasks=self.config.badMask,
+            # Every valid pixel has the same weight in the deconvolution.
+            useWeights=False,
+            convolutionType="fft",
+            catalog=catalog,
+            useStitchedPsf=self.config.useStitchedPsf,
         )
-        return observation
 
     def _deconvolve(
         self,
@@ -410,6 +400,11 @@ class DeconvolveExposureTask(pipeBase.PipelineTask):
         footprintImage: np.ndarray | None = None,
     ) -> tuple[scl.Image, list[float]]:
         """Deconvolve the observed image.
+
+        The model maximizes the log-likelihood ``-0.5 * sum(residual**2)``
+        by gradient ascent, or by FISTA if ``config.useFista`` is set.
+        After each step all negative and non-finite pixels, and all pixels
+        outside of the footprints, are set to zero.
 
         Parameters
         ----------
@@ -420,49 +415,50 @@ class DeconvolveExposureTask(pipeBase.PipelineTask):
             When supplied, the deconvolved model is multiplied by this
             mask after each iteration so the recovered footprints stay
             inside the input footprints.
+
+        Returns
+        -------
+        model : `lsst.scarlet.lite.Image`
+            The deconvolved image in scarlet's model frame.
+        loss : `list` [`float`]
+            The log-likelihood at each iteration.
         """
-        model = observation.images.copy()
-        loss = []
-        step = calculateUpdateStep(observation)
-        for n in range(self.config.maxIter):
-            # cache=True reuses the FFT plan across iterations; the
-            # image shape is stable inside the loop so this is a free
-            # speedup at zero correctness cost.
-            residual = observation.images - observation.convolve(model, cache=True)
-            if np.all(~np.isfinite(residual.data)):
-                self.log.warning(f"Residual is non-finite at iteration {n}, stopping deconvolution")
-                loss.append(-np.inf)
-                break
-            loss.append(-0.5 * np.nansum(residual.data**2))
-            update = observation.convolve(residual, grad=True, cache=True)
-            update.data[:] *= step
-            model += update
-            model.data[(model.data < 0) | ~np.isfinite(model.data)] = 0
-            if footprintImage is not None:
-                model.data[:] *= footprintImage
+        result = _deconvolve(
+            observation,
+            maxIter=self.config.maxIter,
+            minIter=self.config.minIter,
+            eRel=self.config.eRel,
+            useFista=self.config.useFista,
+            useZeroInit=self.config.useZeroInit,
+            capDiffKernel=self.config.capDiffKernel,
+            footprintImage=footprintImage,
+            log=self.log,
+        )
+        for key, value in _diagnostics(observation, result).items():
+            self.metadata[key] = value
+        return result.model, result.loss
 
-            # Check for a diverging model
-            if len(loss) > 1 and loss[-1] < loss[-2]:
-                step = step / 2
-                self.log.warning(f"Loss increased at iteration {n}, decreasing scale to {step}")
-
-            # Check for convergence
-            if n > self.config.minIter and np.abs(loss[-1] - loss[-2]) < self.config.eRel * np.abs(loss[-1]):
-                break
-
-        return model, loss
-
-    def _modelToExposure(self, model: np.ndarray, coadd: afwImage.Exposure) -> afwImage.Exposure:
+    def _modelToExposure(
+        self,
+        model: np.ndarray,
+        coadd: afwImage.Exposure,
+        modelPsf: scl.ImagePsf,
+    ) -> afwImage.Exposure:
         """Convert a deconvolved image array to an Exposure.
 
-        The output exposure's mask is a deep copy of the input coadd's
-        mask, and its variance plane is fresh and filled with ``inf``.
-        Convolution-then-deconvolution alters the per-pixel noise
-        covariance, so the input coadd's variance no longer describes
-        the deconvolved pixel values; the infinite variance signals
-        "no information about the noise here" and naturally zero-weights
-        these pixels under any inverse-variance scheme. Downstream
-        consumers that need a variance plane must supply their own.
+        The mask and variance of the output exposure are deep copies of
+        the mask and variance of the input coadd.
+
+        The variance is an approximation. Deconvolution changes the noise
+        covariance of the pixels, so the variance of the coadd does not
+        describe the deconvolved pixel values exactly. It is kept because
+        the deconvolved image is convolved with a PSF when it is used, for
+        example as a template for difference imaging, and the variance of
+        the coadd is close enough for the result. This may be replaced by
+        a variance that is propagated through the deconvolution in the future.
+
+        The PSF of the output exposure is the model PSF that the image was
+        deconvolved to, not the PSF of the input coadd.
 
         Parameters
         ----------
@@ -470,7 +466,9 @@ class DeconvolveExposureTask(pipeBase.PipelineTask):
             Deconvolved image array.
         coadd :
             Input coadd exposure; its image dtype, bbox, ``ExposureInfo``,
-            and mask contents are reused.
+            mask and variance are reused.
+        modelPsf :
+            The model PSF, which is attached to the output exposure.
         """
         image = afwImage.Image(
             array=model,
@@ -478,22 +476,82 @@ class DeconvolveExposureTask(pipeBase.PipelineTask):
             deep=False,
             dtype=coadd.image.array.dtype,
         )
-        # Deep-copy the mask and build a fresh inf-filled variance so
-        # the output exposure doesn't alias the input coadd's planes.
-        # The variance is deliberately invalidated because the input's
-        # variance does not describe the deconvolved pixel values.
+        # Deep-copy the mask and variance so the output exposure doesn't
+        # alias the input coadd's planes.
         mask = coadd.mask.clone()
-        variance = coadd.variance.Factory(coadd.variance.getBBox())
-        variance.array[:] = np.inf
+        variance = coadd.variance.clone()
         maskedImage = afwImage.MaskedImage(
             image=image,
             mask=mask,
             variance=variance,
             dtype=coadd.image.array.dtype,
         )
+        # Copy the ExposureInfo so that setting the PSF of the output does
+        # not change the PSF of the input coadd.
+        exposureInfo = afwImage.ExposureInfo(coadd.getInfo())
         exposure = afwImage.Exposure(
             maskedImage=maskedImage,
-            exposureInfo=coadd.getInfo(),
+            exposureInfo=exposureInfo,
             dtype=coadd.image.array.dtype,
         )
+        exposure.setPsf(convert.scarletImagePsfToLsst(modelPsf))
         return exposure
+
+    def _modelToCellCoadd(
+        self,
+        model: np.ndarray,
+        coadd: CellCoadd,
+        modelPsf: scl.ImagePsf,
+    ) -> CellCoadd:
+        """Convert a deconvolved image array to a CellCoadd.
+
+        Everything except for the image and the PSF is the same as the input
+        coadd. This includes the variance, which is an approximation (see
+        `_modelToExposure`), and the aperture corrections and noise
+        realizations, which describe the coadd before it was deconvolved.
+
+        Parameters
+        ----------
+        model :
+            Deconvolved image array.
+        coadd :
+            Input coadd.
+        modelPsf :
+            The model PSF, which is used for every cell that has a PSF in the
+            input coadd.
+
+        Returns
+        -------
+        deconvolved :
+            The deconvolved coadd.
+        """
+        bounds = coadd.psf.bounds
+        kernel = modelPsf.data[0]
+        # CellPointSpreadFunction requires NaN kernels for missing cells,
+        # which cell_indices does not include.
+        kernels = np.full(bounds.subgrid_size.as_tuple() + kernel.shape, np.nan, dtype=np.float64)
+        for cell in bounds.cell_indices():
+            index = cell - bounds.subgrid_start
+            kernels[index.i, index.j] = kernel
+
+        deconvolved = CellCoadd(
+            Image(
+                model.astype(coadd.image.array.dtype, copy=False),
+                bbox=coadd.bbox,
+                unit=coadd.unit,
+                sky_projection=coadd.sky_projection,
+            ),
+            mask=coadd.mask.copy(),
+            variance=coadd.variance.copy(),
+            mask_fractions=coadd.mask_fractions,
+            noise_realizations=coadd.noise_realizations,
+            band=coadd.band,
+            psf=CellPointSpreadFunction(kernels, bounds=bounds),
+            aperture_corrections=coadd.aperture_corrections,
+            # These properties raise AttributeError if the coadd has no value.
+            patch=getattr(coadd, "patch", None),
+            provenance=getattr(coadd, "provenance", None),
+            backgrounds=coadd.backgrounds.copy(),
+        )
+        deconvolved.metadata = coadd.metadata
+        return deconvolved

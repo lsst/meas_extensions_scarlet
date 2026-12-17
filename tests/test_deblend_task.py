@@ -27,6 +27,7 @@ model recovery, and skip / failure semantics. The skip tests run
 against targeted single-blend scenes.
 """
 
+import json
 import unittest
 from unittest.mock import patch
 
@@ -41,6 +42,7 @@ from lsst.afw.detection import PeakTable
 from lsst.afw.geom import SpanSet
 from lsst.afw.table import Schema
 from lsst.geom import Box2I, Point2I
+from lsst.meas.extensions.scarlet.deconvolveExposureTask import DeconvolveExposureTask
 from lsst.meas.extensions.scarlet.scarletDeblendTask import (
     ScarletDeblendContext,
     ScarletDeblendTask,
@@ -50,6 +52,7 @@ from lsst.meas.extensions.scarlet.utils import nonzeroBandSupport
 
 import pipeline
 from scenes import SCENES
+from utils import makeStitchedPsf
 
 
 class TestDeblendTask(lsst.utils.tests.TestCase):
@@ -111,7 +114,7 @@ class TestDeblendTask(lsst.utils.tests.TestCase):
 
         blendData = parentBlendData.children[child["deblend_blendId"]]
         full_blend = blendData.minimal_data_to_blend(
-            model_psf=modelData.model_psf[None, :, :],
+            model_psf=modelData.model_psf,
             psf=modelData.psf,
             bands=modelData.bands,
         )
@@ -133,6 +136,70 @@ class TestDeblendTask(lsst.utils.tests.TestCase):
                 neighbors += other.get_model().project(bbox=model.bbox).data
         onSupport = neighbors[:, support]
         return onSupport.max(axis=1, initial=0.0), onSupport.sum(axis=1)
+
+    def test_deblend_stitched_psf_end_to_end(self):
+        """Detect, deconvolve and deblend a cell-coadd (stitched-PSF) scene.
+
+        The ``GaussianPsf`` of each band is replaced with a ``StitchedPsf``
+        that has a 2x2 grid of 58 pixel cells, which covers the 116x116
+        ``multi-blend`` coadd. ``ScarletDeblendTask`` slices the observation
+        to each footprint, so this also tests convolution of an image that
+        covers only part of the grid.
+        """
+        image = pipeline.build_image(SCENES["multi-blend"])
+        bands = image.bands
+        # The sigmas match the PSFs that the scene was rendered with.
+        sigmas = (1.0, 1.2, 1.4)
+        stitchedCoadds = []
+        for b, band in enumerate(bands):
+            exposure = image.mCoadd[band].clone()
+            exposure.setPsf(
+                makeStitchedPsf(sigma=sigmas[b], cell=58, grid=2, kernel=41)
+            )
+            stitchedCoadds.append(exposure)
+        mCoadd = afwImage.MultibandExposure.fromExposures(bands, stitchedCoadds)
+
+        # The pixels are unchanged, so the detection catalog is reusable.
+        detection = pipeline.detect(image)
+        catalog = detection.catalog
+
+        deconvolveConfig = DeconvolveExposureTask.ConfigClass()
+        deconvolveConfig.useStitchedPsf = True
+        deconvolveTask = DeconvolveExposureTask(config=deconvolveConfig)
+        deconvolvedCoadds = [
+            deconvolveTask.run(mCoadd[band], catalog, band=band).deconvolved
+            for band in bands
+        ]
+        mDeconvolved = afwImage.MultibandExposure.fromExposures(bands, deconvolvedCoadds)
+
+        deblendConfig = ScarletDeblendTask.ConfigClass()
+        deblendConfig.useStitchedPsf = True
+        deblendTask = ScarletDeblendTask(schema=Schema(detection.schema), config=deblendConfig)
+        result = deblendTask.run(mCoadd, mDeconvolved, catalog)
+
+        # The model data has the stitched PSF.
+        modelData = result.scarletModelData
+        self.assertIsInstance(modelData.psf, mes.ScarletStitchedPsf)
+        self.assertEqual(tuple(modelData.bands), tuple(bands))
+
+        # The parents with multiple peaks were deblended into children.
+        objectParents = result.objectParents
+        blendedParents = objectParents[
+            (objectParents["parent"] == 0) & (objectParents["deblend_nPeaks"] > 1)
+        ]
+        self.assertGreater(len(blendedParents), 0)
+        for parent in blendedParents:
+            children = result.deblendedCatalog[
+                result.deblendedCatalog["parent"] == parent.get("id")
+            ]
+            self.assertGreater(len(children), 0)
+            self.assertFalse(parent.get("deblend_skipped"))
+
+        # The stitched PSF round-trips through serialization.
+        restored = mes.io.LsstScarletModelData.from_dict(
+            json.loads(modelData.json())
+        )
+        self.assertIsInstance(restored.psf, mes.ScarletStitchedPsf)
 
     def test_skip_too_big(self):
         """A parent footprint exceeding ``maxFootprintArea`` is skipped
@@ -893,7 +960,7 @@ class TestDeblendTask(lsst.utils.tests.TestCase):
                                 image_f.array, model
                             )
                         else:
-                            bbox = mes.utils.bboxToScarletBox(fp.getBBox())
+                            bbox = mes.convert.bboxToScarletBox(fp.getBBox())
                             model = blend.observation.convolve(
                                 source.get_model().project(bbox=bbox),
                                 mode="real",

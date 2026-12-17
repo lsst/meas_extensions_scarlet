@@ -36,17 +36,7 @@ from lsst.afw.table import SourceCatalog, SourceTable
 from lsst.geom import Extent2I, Point2D, Point2I
 from lsst.pipe.base import NoWorkFound
 
-
-class BadPsf(Psf):
-    def __init__(self, validPoint: Point2D, psf: GaussianPsf):
-        self.validPoint = validPoint
-        self.psf = psf
-        super().__init__()
-
-    def computeKernelImage(self, location: Point2D):
-        if location == self.validPoint:
-            return self.psf.computeKernelImage(location)
-        raise InvalidPsfError(f"Invalid PSF at location {location}")
+from utils import BadPsf, makeStitchedPsf
 
 
 class MultiPointBadPsf(Psf):
@@ -358,7 +348,7 @@ class TestUtils(lsst.utils.tests.TestCase):
 
         with warnings.catch_warnings():
             warnings.simplefilter("error", RuntimeWarning)
-            observation = mes.utils.buildObservation(
+            observation = mes.convert.buildObservation(
                 modelPsf, Point2I(25, 25), mCoadd
             )
 
@@ -380,11 +370,67 @@ class TestUtils(lsst.utils.tests.TestCase):
 
         # Test that building the observation fails without a catalog
         with self.assertRaises(NoWorkFound):
-            mes.utils.buildObservation(modelPsf, Point2I(25, 25), mCoadd)
+            mes.convert.buildObservation(modelPsf, Point2I(25, 25), mCoadd)
 
         # Test that building the observation fails even with a catalog
         with self.assertRaises(NoWorkFound):
-            mes.utils.buildObservation(modelPsf, Point2I(25, 25), mCoadd, catalog=catalog)
+            mes.convert.buildObservation(modelPsf, Point2I(25, 25), mCoadd, catalog=catalog)
+
+    def test_buildObservation_stitched_psf(self):
+        """With ``useStitchedPsf``, a multiband coadd of ``StitchedPsf``
+        exposures builds a stitched observation.
+
+        The observed PSF and the difference kernel are both a
+        ``ScarletStitchedPsf`` with the bands of the coadd.
+        """
+        bands = tuple("gr")
+        cell, grid = 15, 2
+        size = cell * grid
+        coadds = []
+        for i, _band in enumerate(bands):
+            masked = afwImage.MaskedImage(Extent2I(size, size), dtype=np.float32)
+            coadd = afwImage.Exposure(masked, dtype=np.float32)
+            coadd.variance.array[:] = 1.0
+            coadd.setPsf(makeStitchedPsf(sigma=1.0 + 0.5 * i, cell=cell, grid=grid))
+            coadds.append(coadd)
+        mCoadd = afwImage.MultibandExposure.fromExposures(bands, coadds)
+
+        modelPsf = scl.utils.integrated_circular_gaussian(sigma=0.8).astype(np.float32)
+        observation = mes.convert.buildObservation(
+            modelPsf, Point2I(size // 2, size // 2), mCoadd, useStitchedPsf=True
+        )
+
+        self.assertIsInstance(observation.psf, mes.ScarletStitchedPsf)
+        self.assertIsInstance(observation.diff_kernel, mes.ScarletStitchedPsf)
+        self.assertEqual(observation.psf.bands, bands)
+        self.assertEqual(tuple(observation.bands), bands)
+        convolved = observation.convolve(observation.images)
+        self.assertEqual(convolved.shape, observation.images.shape)
+
+        # By default the PSF is an ``ImagePsf``.
+        flat = mes.convert.buildObservation(
+            modelPsf, Point2I(size // 2, size // 2), mCoadd
+        )
+        self.assertIsInstance(flat.psf, scl.ImagePsf)
+        self.assertNotIsInstance(flat.psf, mes.ScarletStitchedPsf)
+        self.assertEqual(flat.psf.bands, bands)
+
+    def test_buildObservation_stitched_psf_dtype(self):
+        """The stitched PSF has the dtype of the coadd."""
+        cell, grid = 15, 2
+        size = cell * grid
+        modelPsf = scl.utils.integrated_circular_gaussian(sigma=0.8)
+        for dtype in (np.float32, np.float64):
+            with self.subTest(dtype=dtype):
+                masked = afwImage.MaskedImage(Extent2I(size, size), dtype=dtype)
+                coadd = afwImage.Exposure(masked, dtype=dtype)
+                coadd.variance.array[:] = 1.0
+                coadd.setPsf(makeStitchedPsf(sigma=1.2, cell=cell, grid=grid))
+                mCoadd = afwImage.MultibandExposure.fromExposures(("g",), [coadd])
+                observation = mes.convert.buildObservation(
+                    modelPsf.astype(dtype), Point2I(size // 2, size // 2), mCoadd, useStitchedPsf=True
+                )
+                self.assertEqual(observation.psf.dtype, dtype)
 
     def _generateGoodPsf(self, sigma: float = 1.0):
         # Generate a PSF and Image of the PSF

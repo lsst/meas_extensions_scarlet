@@ -41,8 +41,7 @@ from scipy import ndimage
 from lsst.utils.logging import PeriodicLogger
 from lsst.utils.timer import timeMethod
 
-from . import io, utils
-from .footprint import scarletFootprintToAfw
+from . import convert, io, utils
 from .source import IsolatedSource
 
 __all__ = ["deblend", "ScarletDeblendContext", "ScarletDeblendConfig", "ScarletDeblendTask"]
@@ -138,9 +137,7 @@ def _getDeconvolvedFootprints(
         The configuration for the deblender.
     sigma :
         Per-band noise scale used to normalize the deconvolved image
-        before stacking. Must be sourced from the input coadd's
-        variance plane; the deconvolved exposure deliberately carries
-        an invalidated (zero-filled) variance.
+        before stacking, from the variance plane of the input coadd.
 
     Returns
     -------
@@ -169,7 +166,7 @@ def _getDeconvolvedFootprints(
 
     # Create an indexed image of the footprints so that the value of a pixel
     # gives the index + 1 of the footprints that contain that pixel.
-    scarletBox = utils.bboxToScarletBox(bbox)
+    scarletBox = convert.bboxToScarletBox(bbox)
     footprintImage = scl.detect.footprints_to_image(footprints, scarletBox)
 
     # Ensure that there is a minimal footprint for all peaks
@@ -272,7 +269,7 @@ class ScarletDeblendContext:
         # monotonicity operator will resize itself.
         monotonicity = scl.operators.Monotonicity((101, 101))
         # Build the observation for the entire coadd
-        observation = utils.buildObservation(
+        observation = convert.buildObservation(
             modelPsf=modelPsf,
             psfCenter=mExposure.getBBox().getCenter(),
             mExposure=mExposure,
@@ -280,6 +277,7 @@ class ScarletDeblendContext:
             useWeights=config.useWeights,
             convolutionType=config.convolutionType,
             catalog=catalog,
+            useStitchedPsf=config.useStitchedPsf,
         )
 
         # Create the deconvolved image
@@ -291,9 +289,8 @@ class ScarletDeblendContext:
         else:
             deconvolved = deconvolved[bands]
 
-        # Detect footprints in the deconvolved image. The deconvolved
-        # exposure carries an invalidated (zero-filled) variance plane,
-        # so the per-band noise scale must come from the input coadd.
+        # Detect footprints in the deconvolved image, with the per-band
+        # noise scale of the input coadd.
         sigma = np.nanmedian(np.sqrt(mExposure.variance.array), axis=(1, 2))
 
         footprints, footprintImage = _getDeconvolvedFootprints(
@@ -345,7 +342,7 @@ def deblend(
     """
     # Define the bounding boxes in lsst.geom.Box2I and lsst.scarlet.lite.Box
     footBox = footprint.getBBox()
-    bbox = utils.bboxToScarletBox(footBox)
+    bbox = convert.bboxToScarletBox(footBox)
 
     # Extract the observation that covers the footprint and make
     # a copy so that the changes don't affect the original observation.
@@ -533,6 +530,13 @@ class ScarletDeblendConfig(pexConfig.Config):
         doc="Type of convolution to render the model to the observations.\n"
         "- 'fft': perform convolutions in Fourier space\n"
         "- 'real': peform convolutions in real space.",
+    )
+    useStitchedPsf = pexConfig.Field[bool](
+        default=False,
+        doc="Whether to convolve each cell of a cell-based coadd with its own "
+        "PSF. This is more accurate than using the PSF at the center of the "
+        "image for every pixel, but much slower. Ignored for coadds whose "
+        "PSF is not a ``StitchedPsf``.",
     )
     setSpectra = pexConfig.Field[bool](
         default=True,
@@ -1154,9 +1158,11 @@ class ScarletDeblendTask(pipeBase.Task):
 
         # Initialize the persistable ScarletModelData object
         modelData = io.LsstScarletModelData(
+            isolated={},
+            blends={},
             bands=context.observation.bands,
-            model_psf=context.observation.model_psf[0],
-            psf=context.observation.psfs,
+            model_psf=context.observation.model_psf,
+            psf=context.observation.psf,
         )
 
         if self.config.persistIsolated:
@@ -1839,7 +1845,7 @@ class ScarletDeblendTask(pipeBase.Task):
         # Get the intersection of each deconvolved footprint with
         # the parent footprint.
         for index in footprintIndices:
-            _sclFootprint = scarletFootprintToAfw(sclFootprints[index])
+            _sclFootprint = convert.scarletFootprintToAfw(sclFootprints[index])
             intersection = afwFootprint.intersect(_sclFootprint, copyPeaks=True)
             if len(intersection.peaks) > 0:
                 self._addBlendRecord(

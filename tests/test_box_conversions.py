@@ -31,7 +31,7 @@ import lsst.utils.tests
 
 class TestBoxConversions(lsst.utils.tests.TestCase):
     """Round-trip tests for the box conversions in
-    ``lsst.meas.extensions.scarlet.utils``.
+    ``lsst.meas.extensions.scarlet.convert``.
 
     Scarlet stores boxes as ``(..., y, x)``-ordered shape and origin
     tuples; afw uses ``Box2I`` with separate `(x, y)` accessors. The
@@ -59,8 +59,8 @@ class TestBoxConversions(lsst.utils.tests.TestCase):
         for shape, origin in cases:
             with self.subTest(shape=shape, origin=origin):
                 box = scl.Box(shape, origin)
-                bbox = mes.utils.scarletBoxToBBox(box)
-                roundtripped = mes.utils.bboxToScarletBox(bbox)
+                bbox = mes.convert.scarletBoxToBBox(box)
+                roundtripped = mes.convert.bboxToScarletBox(bbox)
                 self.assertTupleEqual(roundtripped.origin, origin)
                 self.assertTupleEqual(roundtripped.shape, shape)
 
@@ -91,19 +91,19 @@ class TestBoxConversions(lsst.utils.tests.TestCase):
                 extent=(extent.getX(), extent.getY()),
             ):
                 bbox = geom.Box2I(minPoint, extent)
-                box = mes.utils.bboxToScarletBox(bbox)
-                roundtripped = mes.utils.scarletBoxToBBox(box)
+                box = mes.convert.bboxToScarletBox(bbox)
+                roundtripped = mes.convert.scarletBoxToBBox(box)
                 self.assertEqual(roundtripped, bbox)
 
     def test_box_negative_origin(self):
         """Both conversions handle origins below ``(0, 0)``."""
         box = scl.Box((10, 8), (-5, -3))
-        bbox = mes.utils.scarletBoxToBBox(box)
+        bbox = mes.convert.scarletBoxToBBox(box)
         self.assertEqual(bbox.getMinY(), -5)
         self.assertEqual(bbox.getMinX(), -3)
         self.assertEqual(bbox.getHeight(), 10)
         self.assertEqual(bbox.getWidth(), 8)
-        roundtripped = mes.utils.bboxToScarletBox(bbox)
+        roundtripped = mes.convert.bboxToScarletBox(bbox)
         self.assertTupleEqual(roundtripped.origin, box.origin)
         self.assertTupleEqual(roundtripped.shape, box.shape)
 
@@ -111,12 +111,12 @@ class TestBoxConversions(lsst.utils.tests.TestCase):
         """A non-zero ``xy0`` shifts forward and back symmetrically."""
         box = scl.Box((25, 30), (17, 5))
         xy0 = geom.Point2I(100, 200)
-        bbox = mes.utils.scarletBoxToBBox(box, xy0)
+        bbox = mes.convert.scarletBoxToBBox(box, xy0)
         self.assertEqual(bbox.getMinX(), 5 + 100)
         self.assertEqual(bbox.getMinY(), 17 + 200)
         self.assertEqual(bbox.getWidth(), 30)
         self.assertEqual(bbox.getHeight(), 25)
-        roundtripped = mes.utils.bboxToScarletBox(bbox, xy0)
+        roundtripped = mes.convert.bboxToScarletBox(bbox, xy0)
         self.assertTupleEqual(roundtripped.origin, box.origin)
         self.assertTupleEqual(roundtripped.shape, box.shape)
 
@@ -125,14 +125,14 @@ class TestBoxConversions(lsst.utils.tests.TestCase):
         from the pre-refactor ``test_deblend.py``.
         """
         box = scl.Box((25, 30), (17, 5))
-        bbox = mes.utils.scarletBoxToBBox(box)
+        bbox = mes.convert.scarletBoxToBBox(box)
         x0, y0 = bbox.getMin()
         width = bbox.getWidth()
         height = bbox.getHeight()
         self.assertTupleEqual((y0, x0), box.origin)
         self.assertTupleEqual((height, width), box.shape)
 
-        newBox = mes.utils.bboxToScarletBox(bbox)
+        newBox = mes.convert.bboxToScarletBox(bbox)
         self.assertTupleEqual(newBox.origin, box.origin)
         self.assertTupleEqual(newBox.shape, box.shape)
 

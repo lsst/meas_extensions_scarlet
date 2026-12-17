@@ -240,8 +240,8 @@ class ScarletTestCase(lsst.utils.tests.TestCase):
         psfs[:, 0, 0] = 1.0
         observation = scl.Observation.empty(
             bands=bands,
-            psfs=psfs,
-            model_psf=psfs[:1],
+            psf=scl.ImagePsf(psfs, bands=bands),
+            model_psf=scl.ImagePsf(psfs[:1]),
             bbox=bbox,
             dtype=np.float32,
         )
