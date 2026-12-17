@@ -314,6 +314,7 @@ def buildObservation(
         during the fit.
         If `badPixelMasks` is `None` then the default values from
         `ScarletDeblendConfig.badMask` are used.
+        Mask planes that are not defined in `mExposure` are ignored.
     useWeights :
         Whether or not fitting should use inverse variance weights to
         calculate the log-likelihood.
@@ -370,7 +371,10 @@ def buildObservation(
     # Mask out bad pixels
     if badPixelMasks is None:
         badPixelMasks = defaultBadPixelMasks
-    badPixels = mExposure.mask.getPlaneBitMask(badPixelMasks)
+    # Some planes (e.g. INEXACT_PSF and REJECTED) are only defined by the
+    # tasks that build coadds, and getPlaneBitMask raises if one is missing.
+    maskPlanes = mExposure.mask.getMaskPlaneDict()
+    badPixels = mExposure.mask.getPlaneBitMask([name for name in badPixelMasks if name in maskPlanes])
     mask = mExposure.mask.array & badPixels
     weights[mask > 0] = 0
 

@@ -658,6 +658,31 @@ class TestDeconvolveTask(lsst.utils.tests.TestCase):
         flat = task._buildObservation(coadd, catalog=None, band="g")
         self.assertIsInstance(flat.psf, scl.ImagePsf)
 
+    def test_build_observation_undefined_mask_plane(self):
+        """Mask planes that the coadd does not define are ignored, and the
+        defined planes still give their pixels zero weight.
+        """
+        bbox = geom.Box2I(geom.Point2I(0, 0), geom.Extent2I(30, 30))
+        coadd = afwImage.ExposureF(bbox)
+        coadd.variance.array[:] = 1.0
+        coadd.setPsf(GaussianPsf(11, 11, 1.2))
+        coadd.mask.array[3, 4] = coadd.mask.getPlaneBitMask("BAD")
+        expected = np.ones((1, 30, 30))
+        expected[0, 3, 4] = 0
+
+        undefined = "UNDEFINED_PLANE"
+        self.assertNotIn(undefined, coadd.mask.getMaskPlaneDict())
+        for badMask, weights in (
+            ([undefined, "BAD"], expected),
+            ([undefined], np.ones((1, 30, 30))),
+        ):
+            with self.subTest(badMask=badMask):
+                config = DeconvolveExposureTask.ConfigClass()
+                config.badMask = badMask
+                task = DeconvolveExposureTask(config=config)
+                observation = task._buildObservation(coadd, catalog=None, band="g")
+                np.testing.assert_array_equal(observation.weights.data, weights)
+
     def _makeBadPsfCoadd(self):
         """Make a coadd with a PSF that is only valid at ``(5, 6)``."""
         bbox = geom.Box2I(geom.Point2I(0, 0), geom.Extent2I(30, 30))
