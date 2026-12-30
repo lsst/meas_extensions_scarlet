@@ -422,6 +422,28 @@ class TestDeblendTask(lsst.utils.tests.TestCase):
         self.assertEqual(parent.get("deblend_iterations"), 0)
         self.assertFalse(parent.get("deblend_blendConvergenceFailedFlag"))
 
+    def test_deblend_preserves_context_weights(self):
+        """Deblending one footprint leaves the observation of the context,
+        which is shared by all blends, unchanged.
+
+        The box of a footprint can contain pixels of other footprints, so
+        weights that are masked outside the footprint must be a copy.
+        """
+        config = ScarletDeblendTask.ConfigClass()
+        image = pipeline.build_image(SCENES["psf_plus_sersic_blend"])
+        detection = pipeline.detect(image)
+        deconv = pipeline.deconvolve(detection)
+        context = ScarletDeblendContext.build(
+            image.mCoadd, deconv.mDeconvolved, detection.catalog, config
+        )
+        footprint = detection.catalog[0].getFootprint()
+        self.assertLess(footprint.getArea(), footprint.getBBox().getArea())
+        weights = context.observation.weights.data.copy()
+
+        deblend(context, footprint, config)
+
+        np.testing.assert_array_equal(context.observation.weights.data, weights)
+
     def test_detected_peak_skips_pseudo_peaks(self):
         """Each deblended source's ``detectedPeak`` is the real peak at
         its own center, even when a pseudo peak precedes it in the

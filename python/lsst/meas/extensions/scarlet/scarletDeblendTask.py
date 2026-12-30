@@ -349,7 +349,8 @@ def deblend(
 
     # Extract the observation that covers the footprint and make
     # a copy so that the changes don't affect the original observation.
-    observation = context.observation[:, bbox].copy()
+    # A shallow copy would share the arrays with the original.
+    observation = context.observation[:, bbox].copy(deep=True)
     footprintData = footprint.spans.asArray()
 
     # Mask the pixels outside of the footprint
