@@ -459,6 +459,30 @@ class TestNonzeroBandSupport(lsst.utils.tests.TestCase):
     finding U-2 of the ``audits/audit-2026-05-05.md`` audit.
     """
 
+    def test_calcChi2_is_per_pixel_in_each_band(self):
+        """Residuals of one standard deviation give a chi2 of 1 in each
+        pixel of each band, whatever the number of bands.
+        """
+        sigma = 5.0
+        for bands in ("r", "gri", "ugrizy"):
+            with self.subTest(bands=bands):
+                shape = (len(bands), 11, 12)
+                psfs = np.zeros((len(bands), 5, 5), dtype=np.float32)
+                psfs[:, 2, 2] = 1
+                observation = scl.Observation(
+                    images=np.full(shape, sigma, dtype=np.float32),
+                    variance=np.full(shape, sigma**2, dtype=np.float32),
+                    weights=np.full(shape, sigma**-2, dtype=np.float32),
+                    psfs=psfs,
+                    model_psf=psfs[:1],
+                    bands=tuple(bands),
+                )
+                model = scl.Image(np.zeros(shape, dtype=np.float32), bands=tuple(bands))
+                footprint = np.ones(shape, dtype=bool)
+                footprint[:, :3] = False
+                chi2 = mes.utils.calcChi2(model, observation, footprint)
+                np.testing.assert_allclose(chi2.data, footprint, rtol=1e-6)
+
     def test_nonzeroBandSupport_includes_negative_only_pixels(self):
         """A pixel that is negative in some bands and zero in others
         counts as in the support.

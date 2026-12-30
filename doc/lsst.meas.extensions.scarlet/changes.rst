@@ -26,6 +26,14 @@ Blends without any pixels ran for the maximum number of iterations and had
 ``deblend_blendConvergenceFailedFlag`` set.
 The models and fluxes of the affected blends change.
 
+``deblend_chi2`` no longer depends on the number of bands
+---------------------------------------------------------
+
+``deblend_chi2`` is the chi2 per pixel, counted over all bands, but it was
+also divided by the number of bands.
+Values are now larger by the number of bands that were deblended, and a model
+that fits to the noise has a value near 1.
+
 .. _lsst.meas.extensions.scarlet-changes-DM-54841:
 
 DM-54841
