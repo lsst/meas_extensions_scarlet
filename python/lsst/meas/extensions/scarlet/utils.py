@@ -585,18 +585,17 @@ def calcChi2(
     Returns
     -------
     chi2 :
-        The chi2/pixel image for the model.
+        The chi2 of the model in each pixel of each band.
     """
     if doConvolve:
         model = observation.convolve(model)
     if footprint is None:
         footprint = model.data > 0
     bbox = model.bbox
-    nBands = len(observation.images.bands)
     residual = (observation.images[:, bbox].data - model.data) * footprint
     cuts = observation.variance[:, bbox].data != 0
     chi2Data = np.zeros(residual.shape, dtype=residual.dtype)
-    chi2Data[cuts] = residual[cuts]**2 / observation.variance[:, bbox].data[cuts] / nBands
+    chi2Data[cuts] = residual[cuts]**2 / observation.variance[:, bbox].data[cuts]
     chi2 = scl.Image(
         chi2Data,
         bands=model.bands,
